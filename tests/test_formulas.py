@@ -22,6 +22,6 @@ def test_latex_becomes_plain_text():
 
 
 def test_armenian_answers_can_have_formulas_but_no_mixed_words():
-    allowed = re.compile(prompts.ARMENIAN_ANSWER["pattern"])
+    allowed = re.compile(prompts.ARMENIAN_TEXT["pattern"])
     assert allowed.fullmatch("Ինտերվալը s² = c²·t² - l² է, իսկ s² > 0 դեպքում՝ ժամանակային։ E = -∇φ, x^2 <= 1")
     assert not allowed.fullmatch("դասifikացում") and not allowed.fullmatch("вес քաշ")

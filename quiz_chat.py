@@ -25,9 +25,11 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 from agents import render
 from agents.quiz import Question, QuizMaker, Shortage, Topic, read_topics
+from agents.texts import LANGUAGES, t
 from llm_backend import LLMError
+from telegram_ui import changes, say, stop_loading, take_press, without_button
 
-LENGTHS = {5: "5 · short", 10: "10", 15: "15", 20: "20 · long"}
+LENGTHS = {5: "short", 10: "", 15: "", 20: "long"}
 MOST_QUESTIONS = 30
 LISTED = 60  # topics shown for choosing
 IDLE_MINUTES = 30  # after such a pause, a message is a normal question again
@@ -39,6 +41,7 @@ logger = logging.getLogger("quiz")
 class Quiz:
     number: int  # buttons of an older quiz do nothing
     person: int
+    language: str = ""  # a key of LANGUAGES; without one the questions are in the language of the notes
     step: str = "length"  # then chats, topics, list, running, over
     count: int = 0
     shared: list[int] = field(default_factory=list)
@@ -61,8 +64,9 @@ class QuizChat:
     def __init__(
         self, maker: QuizMaker, shared_chats: Callable[[ContextTypes.DEFAULT_TYPE, int], Awaitable[list[int]]],
         on_start: Callable[[ContextTypes.DEFAULT_TYPE, int], None] = lambda context, person: None,
+        language: Callable[[int], str] = lambda person: "", remember: Callable[[int, dict], str] = lambda person, shown: "",
     ):
-        self.maker, self.shared_chats, self.on_start = maker, shared_chats, on_start
+        self.maker, self.shared_chats, self.on_start, self.language, self.remember = maker, shared_chats, on_start, language, remember
         self.quizzes: dict[int, Quiz] = {}  # one for each person
         self._numbers = itertools.count(1)
 
@@ -86,23 +90,26 @@ class QuizChat:
         person = update.effective_user.id
         shared = [c for c in await self.shared_chats(context, person) if self.maker.topics({c})]
         if not shared:
-            await self._say(context, person, "I have no notes to ask about yet. Add me to a chat with notes, and I collect what is posted there.")
+            await self._say(context, person, t(self.language(person), "quiz_no_notes"))
+            return
+        used = set(shared) - self.maker.librarian.store.hidden(person)
+        if not used:
+            await self._say(context, person, t(self.language(person), "all_off"))
             return
         self.on_start(context, person)
-        off = self.maker.librarian.store.hidden(person)
-        quiz = self._new(person, shared=shared, chats=set(shared) - off or set(shared))
+        quiz = self._new(person, shared=shared, chats=used)
         words = context.args or []
         if words and words[0].isdigit() and 1 <= int(words[0]) <= MOST_QUESTIONS:  # /quiz 10
             await self._take_length(context, quiz, int(words[0]))
             return
-        rows = [[self._button(quiz, text, f"length:{n}") for n, text in LENGTHS.items()]]
-        await self._say(context, person, f"🧠 <b>How long should the quiz be?</b>\nChoose or write the number of questions, up to {MOST_QUESTIONS}.", rows)
+        rows = [[self._button(quiz, f"{n} · {t(quiz.language, word)}" if word else str(n), f"length:{n}") for n, word in LENGTHS.items()]]
+        await self._say(context, person, t(quiz.language, "quiz_length", most=MOST_QUESTIONS), rows)
 
     def _new(self, person: int, **values) -> Quiz:
         old = self.quizzes.get(person)
         if old and old.writer:
             old.writer.cancel()
-        quiz = self.quizzes[person] = Quiz(next(self._numbers), person, **values)
+        quiz = self.quizzes[person] = Quiz(next(self._numbers), person, self.language(person), **values)
         return quiz
 
     def takes(self, person: int, reply_to: int = 0) -> bool:
@@ -113,26 +120,42 @@ class QuizChat:
         active = quiz.step != "over" and time.monotonic() - quiz.used < IDLE_MINUTES * 60
         return active or reply_to in quiz.messages
 
-    async def receive_text(self, context: ContextTypes.DEFAULT_TYPE, person: int, text: str, reply_to: int = 0) -> None:
+    async def _look_who_is_in(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz) -> bool:
+        """Only chats the person is in right now count, also in the middle of a quiz. False when none is left."""
+        now = set(await self.shared_chats(context, quiz.person))
+        quiz.shared = [c for c in quiz.shared if c in now]
+        quiz.chats &= now
+        quiz.ready, quiz.missed = ([q for q in x if q.source.post.chat_id in now] for x in (quiz.ready, quiz.missed))
+        return bool(quiz.chats)
+
+    async def _no_chats(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz) -> None:
+        quiz.step = "over"
+        await self._say(context, quiz.person, t(quiz.language, "quiz_no_notes"))
+
+    async def receive_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, reply_to: int = 0) -> None:
+        person = update.effective_user.id
         quiz = self.quizzes[person]
         quiz.used = time.monotonic()
         if quiz.step in {"running", "over"}:
-            context.application.create_task(self._help(context, quiz, text[:500], quiz.messages.get(reply_to)))
+            context.application.create_task(self._help(context, quiz, text[:500], quiz.messages.get(reply_to)), update=update)
             return
         if quiz.step == "length":
             if text.strip().isdigit() and 1 <= int(text) <= MOST_QUESTIONS:
                 await self._take_length(context, quiz, int(text))
             else:
-                await self._say(context, person, f"How many questions? Please send a number from 1 to {MOST_QUESTIONS}.")
+                await self._say(context, person, t(quiz.language, "quiz_number", most=MOST_QUESTIONS))
             return
         if quiz.step == "chats":  # at the next step a written list is welcome, even before the button for it
-            await self._say(context, person, "Please choose the chats with the buttons, then press Continue.")
+            await self._say(context, person, t(quiz.language, "quiz_use_buttons"))
+            return
+        if not await self._look_who_is_in(context, quiz):
+            await self._no_chats(context, quiz)
             return
         topics = read_topics(text, self.maker.topics(quiz.chats))
         if topics:
             await self._begin(context, quiz, topics)
         else:
-            await self._say(context, person, "I found no topics in this message. Send numbers from the list, or one topic per line.")
+            await self._say(context, person, t(quiz.language, "quiz_no_topics"))
 
     async def _help(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz, text: str, about: Question | None) -> None:
         """Answers a message about a question, from the pages it was made from."""
@@ -142,20 +165,25 @@ class QuizChat:
         else:
             open_question, answered = waiting[-1] if waiting else None, quiz.last
         if open_question is None and answered is None:
-            await self._say(context, quiz.person, "✍️ The first question is not ready yet. One moment, please.")
+            await self._say(context, quiz.person, t(quiz.language, "quiz_not_ready"))
             return
         if quiz.helping:
-            await self._say(context, quiz.person, "One moment, I am still answering your last message.")
+            await self._say(context, quiz.person, t(quiz.language, "quiz_busy"))
             return
         quiz.helping = True
         try:
-            note = await context.bot.send_message(quiz.person, "💬 One moment…")
+            if (open_question or answered).source.post.chat_id not in await self.shared_chats(context, quiz.person):
+                await self._say(context, quiz.person, t(quiz.language, "no_originals"))
+                return
+            note = await context.bot.send_message(quiz.person, t(quiz.language, "moment"))
             try:
-                reply = escape(render.plain_formulas(await self.maker.help(text, open_question, answered))[:3000])
+                told = await self.maker.help(text, open_question, answered, LANGUAGES.get(quiz.language, ""))
+                reply = escape(render.plain_formulas(told)[:3000])
             except LLMError as exc:
-                reply = f"❌ {escape(str(exc))}"
-            hint = "\n\n<i>This is about the quiz. To search all notes: /ask and your question.</i>" if quiz.step == "running" else ""
-            rows = [[self._button(quiz, "Next ▶", "next")]] if quiz.step == "running" and not quiz.polls and not quiz.waiting else []
+                logger.warning("No help with a quiz question: %s", exc)
+                reply = t(quiz.language, "model_problem")
+            hint = f"\n\n<i>{t(quiz.language, 'quiz_hint')}</i>" if quiz.step == "running" else ""
+            rows = [[self._button(quiz, t(quiz.language, "next"), "next")]] if quiz.step == "running" and not quiz.polls and not quiz.waiting else []
             await note.edit_text(reply + hint, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows) if rows else None)
             quiz.messages[note.message_id] = open_question or answered
         finally:
@@ -165,7 +193,7 @@ class QuizChat:
         quiz.count = count
         if len(quiz.shared) > 1:
             quiz.step = "chats"
-            await self._say(context, quiz.person, "💬 <b>Which chats should it include?</b>", self._chat_rows(quiz))
+            await self._say(context, quiz.person, t(quiz.language, "quiz_chats"), self._chat_rows(quiz))
         else:
             await self._ask_topics(context, quiz)
 
@@ -175,46 +203,44 @@ class QuizChat:
         for chat in quiz.shared:
             title = store.chat_info(chat, quiz.person).title
             rows.append([self._button(quiz, f"{'✅' if chat in quiz.chats else '⬜'} {title}"[:60], f"chat:{chat}")])
-        return [*rows, [self._button(quiz, "Continue ▶", "chats")]]
+        return [*rows, [self._button(quiz, t(quiz.language, "continue"), "chats")]]
 
     async def _ask_topics(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz) -> None:
         quiz.step = "topics"
         count = len(self.maker.topics(quiz.chats))
-        rows = [[self._button(quiz, f"Everything ({count} topics)", "all")], [self._button(quiz, "Only my list of topics", "list")]]
-        await self._say(context, quiz.person, "📚 <b>What should I ask about?</b>", rows)
+        rows = [[self._button(quiz, t(quiz.language, "quiz_all", count=count), "all")], [self._button(quiz, t(quiz.language, "quiz_my_list"), "list")]]
+        await self._say(context, quiz.person, t(quiz.language, "quiz_about"), rows)
 
     async def _ask_list(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz) -> None:
         quiz.step = "list"
         names = [t.name for t in self.maker.topics(quiz.chats)]
-        listed = "\n".join(f"<b>{n}</b>  {escape(name[:70])}" for n, name in enumerate(names[:LISTED], start=1))
-        more = f"\n… and {len(names) - LISTED} more" if len(names) > LISTED else ""
-        await self._say(
-            context, quiz.person,
-            "📝 <b>Send me the topics.</b> Write your own list, one topic per line, like the questions for an exam. "
-            f"Or send numbers from here, for example <code>1-3, 7</code>.\n\n{listed[:3400]}{more}",
-        )
+        lines = [f"<b>{n}</b>  {escape(name[:70])}" for n, name in enumerate(names[:LISTED], start=1)]
+        lines += [t(quiz.language, "and_more", count=len(names) - LISTED)] if len(names) > LISTED else []
+        await self._say(context, quiz.person, render.fit("\n".join([t(quiz.language, "quiz_list"), "", *lines])))
 
     async def press(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query, person = update.callback_query, update.effective_user.id
         _, number, action, *rest = query.data.split(":")
-        try:
-            await query.answer()
-        except TelegramError as exc:
-            logger.info("Button not confirmed: %s", exc)
         quiz = self.quizzes.get(person)
         if quiz is None or quiz.number != int(number):
-            await query.edit_message_reply_markup(None)
-            await self._say(context, person, "This quiz is over. /quiz starts a new one.")
+            if await take_press(query):
+                await self._say(context, person, t(self.language(person), "quiz_old"))
             return
         quiz.used = time.monotonic()
         if action == "chat" and quiz.step == "chats":
             quiz.chats ^= {int(rest[0])} & set(quiz.shared)
-            await query.edit_message_reply_markup(InlineKeyboardMarkup(self._chat_rows(quiz)))
+            await stop_loading(query)
+            await changes(query.edit_message_reply_markup(InlineKeyboardMarkup(self._chat_rows(quiz))))
             return
-        if action == "chats" and quiz.step == "chats" and not quiz.chats:
-            await self._say(context, person, "Please choose at least one chat.")
+        if action in {"chats", "all", "list", "again"} and not await self._look_who_is_in(context, quiz):
+            await stop_loading(query)
+            if action == "chats" and quiz.shared:
+                await self._say(context, person, t(quiz.language, "quiz_one_chat"))
+            else:
+                await self._no_chats(context, quiz)
             return
-        await query.edit_message_reply_markup(without_button(query, query.data) if action == "next" else None)
+        if not await take_press(query, without_button(query) if action == "next" else None):
+            return
         if action == "length" and quiz.step == "length":
             await self._take_length(context, quiz, int(rest[0]))
         elif action == "chats" and quiz.step == "chats":
@@ -236,57 +262,68 @@ class QuizChat:
 
     async def _begin(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz, topics: list[Topic]) -> None:
         quiz.step, quiz.waiting = "running", True
-        about = f"{len(topics)} topics" if len(topics) > 1 else f"“{escape(topics[0].name[:80])}”"
+        about = t(quiz.language, "topics", count=len(topics)) if len(topics) > 1 else f"“{escape(topics[0].name[:80])}”"
         await self._say(
-            context, quiz.person, f"✍️ I am writing {quiz.count} questions about {about}. The first one takes about 20 seconds, the others come while you answer.\n\n"
-            "During the quiz you can write to me about a question, in any language: I explain it or translate it.",
-            [[self._button(quiz, "🏁 Finish early", "stop")]],
+            context, quiz.person, t(quiz.language, "quiz_writing", count=quiz.count, about=about), [[self._button(quiz, t(quiz.language, "quiz_stop"), "stop")]],
         )
-        quiz.writer = context.application.create_task(self._write(context, quiz, topics))
+        quiz.writer = asyncio.create_task(self._write(context, quiz, topics))  # not a task of the application, which waits for those when it stops
 
     async def _write(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz, topics: list[Topic]) -> None:
         problem = ""
         try:
-            async for question in self.maker.questions(topics, quiz.chats, quiz.count, quiz.shortage):
+            async for question in self.maker.questions(topics, quiz.chats, quiz.count, quiz.shortage, LANGUAGES.get(quiz.language, "")):
                 quiz.ready.append(question)
                 if quiz.waiting:
                     await self._next(context, quiz)
         except LLMError as exc:
-            problem = str(exc)
+            logger.warning("The quiz stopped: %s", exc)
+            problem = t(quiz.language, "model_problem")
         except Exception:
             logger.exception("Writing the quiz failed")
-            problem = "Something went wrong while I wrote the questions."
+            problem = t(quiz.language, "quiz_failed")
         quiz.writer = None
-        if problem:
-            await self._say(context, quiz.person, f"❌ {escape(problem)}")
-        if quiz.waiting:
-            await self._next(context, quiz)
+        try:
+            if problem:
+                await self._say(context, quiz.person, problem)
+            if quiz.waiting:
+                await self._next(context, quiz)
+        except TelegramError as exc:
+            logger.warning("The end of the quiz was not sent: %s", exc)
+            quiz.waiting = False
 
     async def _next(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz) -> None:
-        if quiz.ready:
-            quiz.waiting = False
-            question = quiz.ready.pop(0)
-            quiz.shown += 1
-            order = question.order = random.sample(range(4), 4)
-            try:
-                poll = await context.bot.send_poll(
-                    quiz.person, f"{quiz.shown}/{quiz.count}  {question.text}", [question.options[i] for i in order],
-                    type="quiz", is_anonymous=False, correct_option_ids=[order.index(0)], explanation=_short(render.plain_formulas(question.why), 200),
-                )
-            except TelegramError as exc:
-                logger.warning("A question was not sent: %s", exc)
-                quiz.shown -= 1
-                if not isinstance(exc, BadRequest):  # the connection is lost, so keep it for later
-                    quiz.ready.insert(0, question)
-                await self._say(context, quiz.person, "I could not send the next question.", [[self._button(quiz, "Next ▶", "next")]])
+        try:
+            await self._look_who_is_in(context, quiz)
+            if quiz.ready:
+                await self._send_question(context, quiz)
                 return
-            quiz.polls[poll.poll.id] = question, order.index(0)
-            quiz.messages[poll.message_id] = question
-        elif quiz.writer:
+        except TelegramError as exc:
+            logger.warning("A question was not sent: %s", exc)
+            quiz.waiting = False
+            await self._say(context, quiz.person, t(quiz.language, "quiz_not_sent"), [[self._button(quiz, t(quiz.language, "next"), "next")]])
+            return
+        if quiz.writer and quiz.chats:
             quiz.waiting = True
-            await self._say(context, quiz.person, "✍️ I am still writing the next question…")
+            await self._say(context, quiz.person, t(quiz.language, "quiz_still"))
         else:
             await self._finish(context, quiz)
+
+    async def _send_question(self, context: ContextTypes.DEFAULT_TYPE, quiz: Quiz) -> None:
+        quiz.waiting = False
+        question = quiz.ready.pop(0)
+        order = question.order = random.sample(range(4), 4)
+        try:
+            poll = await context.bot.send_poll(
+                quiz.person, f"{quiz.shown + 1}/{quiz.count}  {question.text}", [question.options[i] for i in order],
+                type="quiz", is_anonymous=False, correct_option_ids=[order.index(0)], explanation=_short(render.plain_formulas(question.why), 200),
+            )
+        except TelegramError as exc:
+            if not isinstance(exc, BadRequest):  # the connection is lost, so keep it for later
+                quiz.ready.insert(0, question)
+            raise
+        quiz.shown += 1
+        quiz.polls[poll.poll.id] = question, order.index(0)
+        quiz.messages[poll.message_id] = question
 
     async def poll_answered(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         answer = update.poll_answer
@@ -295,6 +332,7 @@ class QuizChat:
             return
         question, right = quiz.polls.pop(answer.poll_id)
         quiz.last, quiz.used = question, time.monotonic()
+        report = self.remember(quiz.person, question.record(question.options[question.order[answer.option_ids[0]]]))
         if answer.option_ids[0] == right:
             quiz.right += 1
             await self._next(context, quiz)
@@ -302,10 +340,12 @@ class QuizChat:
         quiz.missed.append(question)
         source = question.source
         page = f"{source.post.id}.{source.page}" if source.page else str(source.post.id)
-        buttons = [[InlineKeyboardButton("📎 Show the original", callback_data=f"src:{page}")], [self._button(quiz, "Next ▶", "next")]]
+        buttons = [[InlineKeyboardButton(t(quiz.language, "original"), callback_data=f"src:{page}")], [self._button(quiz, t(quiz.language, "next"), "next")]]
+        buttons.insert(1, [InlineKeyboardButton(t(quiz.language, "report"), callback_data=f"report:{report}")])
+        topic = f"<i>{escape(question.topic[:120])}</i>"
         told = await self._say(
             context, quiz.person,
-            f"✅ <b>{escape(question.options[0])}</b>\n{escape(render.plain_formulas(question.why)[:900])}\n\n<i>{escape(question.topic[:120])}</i>", buttons,
+            f"✅ <b>{escape(question.options[0])}</b>\n{escape(render.plain_formulas(question.why)[:900])}\n\n" + (f'<a href="{source.post.link}">{topic}</a>' if source.post.link else topic), buttons,
         )
         quiz.messages[told.message_id] = question
 
@@ -315,17 +355,18 @@ class QuizChat:
             quiz.writer = None
         quiz.step, quiz.waiting = "over", False
         answered = quiz.right + len(quiz.missed)
-        lines = [f"🏁 <b>{quiz.right} of {answered} right</b>" if answered else "🏁 <b>No questions this time</b>"]
+        score = t(quiz.language, "quiz_score", right=quiz.right, answered=answered) if answered else t(quiz.language, "quiz_empty")
+        lines = [f"🏁 <b>{score}</b>"]
         if quiz.missed:
-            lines.append("\n<b>Look at these again</b>")
-            lines += [f"• {escape(t[:100])}" for t in dict.fromkeys(q.topic for q in quiz.missed)]
+            lines.append(f"\n<b>{t(quiz.language, 'quiz_again')}</b>")
+            lines += [f"• {escape(name[:100])}" for name in dict.fromkeys(q.topic for q in quiz.missed)]
         elif answered:
-            lines.append("Nothing missed. 👏")
+            lines.append(t(quiz.language, "quiz_perfect"))
         if quiz.shortage.missing:
-            lines.append("\n<b>Not in your notes</b>")
-            lines += [f"• {escape(t[:100])}" for t in quiz.shortage.missing[:15]]
-        rows = [[self._button(quiz, f"🔁 Repeat what I missed ({len(quiz.missed)})", "again")]] if quiz.missed else []
-        await self._say(context, quiz.person, "\n".join(lines) + "\n\n/quiz starts a new one.", rows)
+            lines.append(f"\n<b>{t(quiz.language, 'quiz_missing')}</b>")
+            lines += [f"• {escape(name[:100])}" for name in quiz.shortage.missing[:15]]
+        rows = [[self._button(quiz, t(quiz.language, "quiz_repeat", count=len(quiz.missed)), "again")]] if quiz.missed else []
+        await self._say(context, quiz.person, render.fit("\n".join(lines), 3900) + f"\n\n{t(quiz.language, 'quiz_new')}", rows)
 
     # -------------------------------------------------------------- helpers
 
@@ -333,16 +374,7 @@ class QuizChat:
         return InlineKeyboardButton(text, callback_data=f"quiz:{quiz.number}:{action}")
 
     async def _say(self, context: ContextTypes.DEFAULT_TYPE, person: int, text: str, rows: list | None = None) -> Message:
-        buttons = InlineKeyboardMarkup(rows) if rows else None
-        return await context.bot.send_message(person, text, parse_mode=ParseMode.HTML, reply_markup=buttons, disable_web_page_preview=True)
-
-
-def without_button(query, data: str) -> InlineKeyboardMarkup | None:
-    """The buttons of a message without the one that was used."""
-    markup = getattr(query.message, "reply_markup", None)
-    rows = [[b for b in row if b.callback_data != data] for row in markup.inline_keyboard] if markup else []
-    rows = [row for row in rows if row]
-    return InlineKeyboardMarkup(rows) if rows else None
+        return await say(context, person, text, InlineKeyboardMarkup(rows) if rows else None)
 
 
 def _short(text: str, limit: int) -> str:

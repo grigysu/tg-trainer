@@ -90,7 +90,7 @@ class Channel:
         self.count += 1
         message = {
             "message_id": number or self.count, "date": 1790000000 + self.count,
-            "chat": {"id": chat, "type": "channel", "title": "ML notes"}, **parts,
+            "chat": {"id": chat, "type": "channel", "title": "ML notes" if chat == CHANNEL else "Test <data>"}, **parts,
         }
         await self.app.process_update(Update.de_json({"update_id": 5000 + self.count, kind: message}, self.app.bot))
 
@@ -122,7 +122,12 @@ async def test_posts_become_topics_and_answers(setup, slides):
     assert not any(int(m["chat_id"]) == CHANNEL for m in setup.server.sent)  # the bot never writes in the channel
 
     overview = await setup.member.text("/notes")
-    assert "3 posts ready" in overview and "Transfer learning (2)" in overview
+    assert "I have read everything" in overview and "3 notes from 5 messages" in overview and "last message: " in overview
+    assert "Transfer learning" not in overview  # short; the titles open with a button
+    await setup.member.press(f"notes:{CHANNEL}")
+    assert "Transfer learning (2)" in setup.server.edited[-1] and "Back" in setup.server.boards[-1]["inline_keyboard"][0][0]["text"]
+    await setup.member.press("notes:")
+    assert setup.server.edited[-1] == overview
     await setup.member.text("/ask what does fine-tuning change?")
     reply = setup.server.edited[-1]
     assert "It updates &lt;all&gt; weights." in reply and "https://t.me/c/1234567890/" in reply
@@ -133,6 +138,8 @@ async def test_only_members_read_the_notes(setup, slides):
     await setup.file(slides, "lecture.pdf")
     await setup.read_all()
     assert "I have no notes for you" in await setup.stranger.text("/notes")
+    await setup.stranger.press(f"notes:{CHANNEL}")  # a button from somebody else shows nothing either
+    assert "I have no notes for you" in setup.server.edited[-1]
     assert "I have no notes for you" in await setup.stranger.text("/ask what is fine-tuning?")
     assert "answer" not in setup.app.bot_data["llm"].labels
     assert "Write your question" in await setup.member.text("/ask")  # the stranger does not hold the seat
@@ -160,7 +167,9 @@ async def test_bad_files_do_not_stop_the_reader(setup, slides):
     await setup.file(slides, "lecture.pdf")
     await setup.file(slides, "lecture copy.pdf")
     assert await setup.read_all() == {"failed": 2, "skipped": 2, "done": 1}
-    assert "looks damaged" in await setup.member.text("/notes")
+    assert "could not read: 2" in await setup.member.text("/notes")
+    await setup.member.press(f"notes:{CHANNEL}")
+    assert "looks damaged" in setup.server.edited[-1]
 
 
 async def test_pictures_wait_for_a_model_that_can_see(setup, tmp_path):
@@ -170,7 +179,7 @@ async def test_pictures_wait_for_a_model_that_can_see(setup, tmp_path):
     scan = make_pdf(tmp_path / "scan.pdf", [[], []], footer=False).read_bytes()
     await setup.file(scan, "scan.pdf")
     assert await setup.read_all() == {"picture": 2}
-    assert "2 pictures or scans saved" in await setup.member.text("/notes")
+    assert "can't read yet: 2" in await setup.member.text("/notes")
     setup.app.bot_data["llm"].sees = True
     assert await setup.read_all() == {"done": 2}
     assert setup.app.bot_data["llm"].labels.count("read picture") == 3  # one photo and two scanned pages
@@ -279,7 +288,7 @@ async def test_group_of_the_owner_is_collected_at_once(setup):
     await setup.post(chat=GROUP, kind="message", text=LONG)
     await setup.read_all()
     assert setup.store.counts({GROUP}) == {"done": 1}
-    assert "1 post ready" in await setup.member.text("/notes")
+    assert "1 notes from 1 messages" in await setup.member.text("/notes")
     await move_bot(setup, 7, "administrator")  # a new role is not a new group
     assert "collect notes" not in setup.server.sent[-1]["text"]
     await move_bot(setup, 7, "left")
@@ -575,7 +584,7 @@ async def test_questions_wait_in_line(setup):
     await setup.read_all()
     gate, order = asyncio.Semaphore(0), []
 
-    async def slow(question, chats):
+    async def slow(question, chats, language):
         order.append(question)
         await gate.acquire()
         return Answer(f"Answer to {question}", [])
@@ -634,13 +643,13 @@ async def test_failed_question_frees_the_line(setup):
     await setup.post(text=LONG)
     await setup.read_all()
 
-    async def broken(question, chats):
+    async def broken(question, chats, language):
         raise LLMError("The local model took too long to answer.")
 
     setup.librarian.answer = broken
     for _ in range(4):
         await setup.member.text("what is it?")
-        assert "took too long" in setup.server.edited[-1]
+        assert "does not answer right now" in setup.server.edited[-1]
     assert setup.app.bot_data["line"].free == setup.app.bot_data["line"].places
 
 
@@ -726,26 +735,26 @@ async def test_two_people_share_what_is_collected(setup, monkeypatch):
     read = len(setup.app.bot_data["llm"].labels)
     setup.server.absent.remove((-100201, 8))  # S joins the chat of F: nothing is read again
     assert set(await bot.shared_chats(context, 8)) == everything
-    assert "4 posts ready" in await setup.stranger.text("/notes")
+    assert (await setup.stranger.text("/notes")).count("1 notes from") == 4
     assert len(setup.app.bot_data["llm"].labels) == read
     setup.server.absent.add((-100203, 8))  # S leaves a chat: its notes are closed at once
-    assert "3 posts ready" in await setup.stranger.text("/notes")
-    assert "4 posts" not in await setup.member.text("/notes")
+    assert (await setup.stranger.text("/notes")).count("1 notes from") == 3
+    assert (await setup.member.text("/notes")).count("1 notes from") == 3
 
 
 async def test_chats_are_switched_for_one_person(setup):
     setup.server.members = {7, 8}
     await setup.post(text=LONG)
     await setup.read_all()
-    assert "1 message" in await setup.member.text("/chats") and "Transfer learning" in await setup.member.text("/chats")
+    assert "messages: 1" in await setup.member.text("/chats") and "Transfer learning" in await setup.member.text("/chats")
     await setup.member.press(f"chat:{CHANNEL}")
     assert "⬜" in setup.server.edited[-1] and "⬜" in setup.server.boards[-1]["inline_keyboard"][0][0]["text"]
     assert "switched off" in await setup.member.text("/ask what is fine-tuning?")
-    assert "1 post ready" in await setup.stranger.text("/notes")  # another member still has it
+    assert "switched off" in await setup.member.text("/notes") and "switched off" not in await setup.stranger.text("/notes")  # another member still has it
     await setup.post(text="Freezing the backbone saves time.")
     await setup.read_all()
     await setup.member.press(f"chat:{CHANNEL}")
-    assert "✅" in setup.server.edited[-1] and "2 messages" in setup.server.edited[-1]  # nothing was missed
+    assert "✅" in setup.server.edited[-1] and "messages: 2" in setup.server.edited[-1]  # nothing was missed
 
 
 async def test_nobody_switches_a_chat_they_are_not_in(setup):

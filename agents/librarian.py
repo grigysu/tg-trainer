@@ -1,4 +1,4 @@
-"""The notes agent: reads new channel posts, finds their topics and answers questions.
+"""The notes agent: reads new posts of the chats, finds their topics and answers questions.
 
 The same rule as for lesson plans: the model writes, code checks. An answer is shown only
 when it names excerpts that were really given to the model.
@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -29,12 +29,18 @@ SIFT_SIZE = 15  # messages judged in one request
 TITLE_CHARS = 200  # a longer message is never a title
 UNREADABLE = "The model could not read this picture. It may be handwriting"
 DESCRIBED = "a photo that could not be read, only a description"
+DOWNLOADS = 5  # how often a file is asked for before the bot gives up
+
+
+class TryLater(Exception):
+    """Telegram did not send a file in time. The post stays new."""
 
 
 @dataclass
 class Answer:
     text: str  # empty when the notes do not contain the answer
     sources: list[Found]  # the excerpts it uses, or the closest ones when there is no answer
+    trace: dict = field(default_factory=dict)  # how it was found, for a report about a wrong answer
 
 
 class Librarian:
@@ -43,6 +49,7 @@ class Librarian:
     ):
         self.llm, self.store, self.download, self.embedder = llm, store, download, embedder
         self.wake = asyncio.Event()
+        self.tries: dict[int, int] = {}  # post -> downloads that failed
 
     # ------------------------------------------------------ new posts
 
@@ -51,8 +58,8 @@ class Librarian:
         while True:
             try:
                 worked = not is_busy() and await self.step()
-            except LLMError as exc:
-                logger.warning("Waiting for the local model: %s", exc)
+            except (LLMError, TryLater) as exc:
+                logger.warning("Waiting: %s", exc)
                 worked = False
             except Exception:
                 logger.exception("Reading a post failed")
@@ -82,6 +89,11 @@ class Librarian:
                 self.store.mark(post, "failed", "The model could not finish reading it")
             except LLMError:
                 raise
+            except TryLater:
+                self.tries[post.id] = self.tries.get(post.id, 0) + 1
+                if self.tries[post.id] < DOWNLOADS:
+                    raise
+                self.store.mark(post, "failed", "Telegram did not send this file")
             except NoteError as exc:
                 self.store.mark(post, "failed", str(exc))
             except Exception as exc:  # one strange file must not block all others
@@ -224,16 +236,21 @@ class Librarian:
 
     # ------------------------------------------------------- questions
 
-    async def search(self, question: str, chats: set[int], hits: int = 8, space: int = notes.EXCERPT_CHARS) -> tuple[list[Found], str]:
-        """What to read for a question, and the language of the person."""
+    async def search(
+        self, question: str, chats: set[int], hits: int = 8, space: int = notes.EXCERPT_CHARS, language: str = "", trace: dict | None = None
+    ) -> tuple[list[Found], str]:
+        """What to read for a question, and the language for the answer: the one of the question.
+
+        `language` is the one the person chose. It counts when the question does not show its own.
+        """
         names = self.store.topic_names(chats)
         listed = names if len(names) <= MAX_LISTED else await self._likely_topics(names, question, chats)
         try:
             plan = await self.llm.generate_json(
-                prompts.plan_search(question, list(listed.values())), prompts.SEARCH_SCHEMA, 0, 400, "search words"
+                prompts.plan_search(question, list(listed.values()), language), prompts.SEARCH_SCHEMA, 0, 400, "search words"
             )
         except AnswerCutOff:  # it repeats one word until the limit; the question alone still finds a lot
-            plan = {"language": "English", "armenian": "", "english": "", "russian": "", "topics": []}
+            plan = {"language": language or "English", "armenian": "", "english": "", "russian": "", "topics": []}
         plan["armenian"] = re.sub(r"(\w+)(?:\W+\1\b)+", r"\1", plan["armenian"])  # one word again and again
         numbers = list(listed)
         topics = [numbers[n - 1] for n in dict.fromkeys(plan["topics"]) if 1 <= n <= len(numbers)]
@@ -241,24 +258,33 @@ class Librarian:
         meanings = [question, plan["armenian"]] if plan["armenian"] else [question]
         vectors = await self.embedder.questions(meanings) if self.embedder else []
         found = self.store.search(words, chats, topics, vectors, self.model, hits, space)
-        return found, "Armenian" if is_armenian(question) else plan["language"]
+        if trace is not None:
+            trace |= {"search words": {k: plan[k] for k in ("armenian", "english", "russian")}, "topics": [names[n] for n in topics]}
+            trace["excerpts"] = [
+                {"number": n, "message": f.post.message_id, "chat": f.post.chat_id, "title": f.section, "place": f.place, "score": round(f.score, 3), "text": f.text}
+                for n, f in enumerate(found, start=1)
+            ]
+        possible = possible_languages(question, language)
+        return found, possible[0] if len(possible) == 1 else plan["language"]
 
-    async def answer(self, question: str, chats: set[int]) -> Answer:
+    async def answer(self, question: str, chats: set[int], language: str = "") -> Answer:
         names = self.store.topic_names(chats)
-        found, language = await self.search(question, chats)
+        trace: dict = {}
+        found, language = await self.search(question, chats, language=language, trace=trace)
         if not found:
-            return Answer("", [])
+            return Answer("", [], trace)
         reply = await self.llm.generate_json(
             prompts.answer(question, excerpts(found), language, contents(names), self._originals(found)),
             prompts.answer_schema(language == "Armenian"), 0, 900, "answer",
         )
+        trace["model"] = reply
         used = [found[i - 1] for i in dict.fromkeys(reply["excerpts"]) if 1 <= i <= len(found)]
         from_list = 0 in reply["excerpts"] and bool(names)
         if not reply["found"] or not (used or from_list) or not reply["answer"].strip():
             closest = sorted((f for f in found if f.score), key=lambda f: -f.score)
             photos = [f for f in closest[3:] if f.post.described][:2]  # the answer may be on a page that only a person can read
-            return Answer("", closest[:3] + photos)
-        return Answer(reply["answer"].strip(), used)
+            return Answer("", closest[:3] + photos, trace)
+        return Answer(reply["answer"].strip(), used, trace)
 
     @property
     def model(self) -> str:
@@ -280,6 +306,18 @@ class Librarian:
 def is_armenian(text: str) -> bool:
     """The alphabet decides, so an Armenian question with English terms stays Armenian."""
     return any("\u0531" <= c <= "\u0587" for c in text)
+
+
+def possible_languages(text: str, chosen: str = "") -> list[str]:
+    """What a message can be written in, by its letters. Latin letters can also be Armenian: "inch e"."""
+    if is_armenian(text):
+        return ["Armenian"]
+    if re.search("[А-Яа-я]", text):
+        return ["Russian"]
+    words = re.findall(r"[^\W\d_]{2,}", text)
+    if chosen and len(words) < 2 and all(len(w) == 2 for w in words):
+        return [chosen]  # only a formula, like "E = mc2"
+    return list(dict.fromkeys(["English", "Armenian", chosen or "English"]))
 
 
 def contents(names: dict[int, str], limit: int = 3000) -> str:

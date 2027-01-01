@@ -1,4 +1,3 @@
-import asyncio
 from email import message_from_bytes, policy
 
 import httpx
@@ -15,7 +14,7 @@ from tools.slides import SlideError, SlideIndex, parse_slides
 def test_pdf_pages_of_one_slide_are_merged(tmp_path):
     deck = parse_slides(make_pdf(tmp_path / "a.pdf", LECTURE))
     assert [s.pages for s in deck.slides] == [[1], [2, 3], [4]]
-    assert "class scores" in deck.get(2).text
+    assert "class scores" in deck.slides[1].text
     assert "Teacher" not in deck.as_text()  # the footer is gone
 
 

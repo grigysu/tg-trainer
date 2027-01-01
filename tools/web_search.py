@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+from bs4.builder import ParserRejectedMarkup
 
 USER_AGENT = "Mozilla/5.0 (compatible; TeachingAssistantBot/1.0)"
 SKIPPED_SITES = ("pinterest.", "facebook.", "instagram.", "tiktok.", "quora.", "x.com", "twitter.", "linkedin.")
@@ -113,7 +114,10 @@ async def _open_page(client: httpx.AsyncClient, item: Resource) -> Resource | No
     except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
         return None
 
-    soup = BeautifulSoup(body, "html.parser")
+    try:
+        soup = BeautifulSoup(body, "html.parser")
+    except ParserRejectedMarkup:  # a damaged page
+        return None
     for tag in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
         tag.decompose()
     paragraphs = [re.sub(r"\s+", " ", p.get_text(" ")).strip() for p in soup.find_all("p")]

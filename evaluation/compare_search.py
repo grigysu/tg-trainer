@@ -72,6 +72,8 @@ async def compare(store: NoteStore, chat: int, groups: dict[str, list], is_right
                     place = next((n for n, i in enumerate(order, start=1) if i in right), 0)
                     group_results = results.setdefault(method, {}).setdefault(group, {})
                     group_results[question] = place
+    if not results:
+        raise SystemExit("No embedding server answers. Start scripts/start_embeddings.ps1 first.")
     print(f"\n{len(index.pieces)} pieces. Right piece first / in the best 3 / in the best 8 (these reach the prompt)")
     print(f"{'':52}" + "".join(f"{f'{g} ({len(q)})':>22}" for g, q in groups.items()))
     for method, by_group in results.items():

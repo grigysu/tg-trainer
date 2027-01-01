@@ -76,7 +76,9 @@ class Player:
     def buttons(self) -> dict[str, str]:
         for message in reversed(self.server.sent):
             if message.get("reply_markup") and message["kind"] == "sendMessage":
-                return {b["text"]: b["callback_data"] for row in json.loads(message["reply_markup"])["inline_keyboard"] for b in row}
+                found = {b["text"]: b["callback_data"] for row in json.loads(message["reply_markup"])["inline_keyboard"] for b in row if "url" not in b}
+                if found:  # links to the chat are no answers
+                    return found
         return {}
 
     async def press(self, start: str) -> str:
@@ -140,7 +142,7 @@ async def test_my_own_list_of_topics(quiz):
     while quiz.server.sent[-1]["kind"] == "sendPoll":
         result = await quiz.answer(right=True)
     assert "4 of 4 right" in result and "Not in your notes" in result and "• astrology" in result
-    asked = [m[1]["content"][-1]["text"].split("TOPIC: ")[1].splitlines()[0] for m in quiz.llm.quiz_prompts]
+    asked = [m[1]["content"].split("TOPIC: ")[1].splitlines()[0] for m in quiz.llm.quiz_prompts]
     assert set(asked) == {"fine-tuning weights"}
 
 
@@ -192,7 +194,7 @@ async def test_finish_early_and_a_model_that_stops(quiz):
     quiz.llm.generate_json = broken
     await quiz.chat.text("/quiz 5")
     text = await quiz.press("Everything")
-    assert "The local model is not running" in text and "No questions this time" in text
+    assert "does not answer right now" in text and "No questions this time" in text
 
 
 async def test_lost_connection_keeps_the_question(quiz):
@@ -261,7 +263,7 @@ async def test_when_messages_are_normal_questions_again(quiz):
 async def test_typed_topics_without_the_button(quiz):
     await quiz.chat.text("/quiz 1")
     await quiz.chat.text("fine-tuning weights")
-    assert len(quiz.polls()) == 1 and "TOPIC: fine-tuning weights" in quiz.llm.quiz_prompts[-1][1]["content"][-1]["text"]
+    assert len(quiz.polls()) == 1 and "TOPIC: fine-tuning weights" in quiz.llm.quiz_prompts[-1][1]["content"]
 
 
 async def test_plan_and_quiz_do_not_mix(quiz, slides):  # noqa: F811

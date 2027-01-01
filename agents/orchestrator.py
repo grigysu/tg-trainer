@@ -21,6 +21,7 @@ from tools.slides import Deck, SlideIndex
 
 STEPS = ["Slide summary", "Concept map", "Web research", "Teaching plan", "Revision", "Email draft", "Translation"]
 DRAFT_NOTE = "The Armenian text is a draft by a small local model. Please proofread it before use."
+NOT_TRANSLATED = "text(s) stayed in English because the translation failed."
 MAX_REVISIONS = 2  # the second one happens only if the exact checks still fail
 Progress = Callable[[str, str], Awaitable[None]]  # (step, "start" | "done" | "warning")
 
@@ -82,6 +83,8 @@ class Orchestrator:
         deck, log = session.deck, session.log
         package = deepcopy(session.package)  # the old package stays if this fails
         package.timings, package.revision_notes = [], []
+        old = {DRAFT_NOTE, *check_plan(package.content, package.request.minutes, deck)}  # checked again below
+        package.warnings = [w for w in package.warnings if w not in old and not w.endswith(NOT_TRANSLATED)]
         async with _Step("Revision", package, log, progress):
             slides = await self._slides_for_prompt(deck)
             await self._revise(package, deck, session.index, slides, log, wish=wish)
@@ -96,7 +99,7 @@ class Orchestrator:
                 package.translated, missed = await self._translate(package.content)
                 package.warnings = [w for w in package.warnings if w != DRAFT_NOTE] + [DRAFT_NOTE]
                 if missed:
-                    step.warn(f"{missed} text(s) stayed in English because the translation failed.")
+                    step.warn(f"{missed} {NOT_TRANSLATED}")
 
     # ------------------------------------------------------------ research
 

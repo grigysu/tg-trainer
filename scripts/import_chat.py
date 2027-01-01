@@ -1,6 +1,6 @@
-"""Adds the older posts of a notes channel, because Telegram shows bots only new ones.
+"""Adds the older posts of a chat with notes, because Telegram shows bots only new ones.
 
-1. In Telegram Desktop open the channel, then ⋮ > Export chat history.
+1. In Telegram Desktop open the chat, then open its menu and choose "Export chat history".
    Tick photos and files, set the size limit high enough, choose the format JSON.
 2. python scripts/import_chat.py "path/to/ChatExport_2026-12-30"
 
@@ -55,7 +55,7 @@ def import_export(folder: Path, store: NoteStore, chats: set[int]) -> Counter:
         if post is None:
             result["nothing to read"] += 1
             continue
-        if file and "status" not in post:
+        if file and post["kind"] != "text" and "status" not in post:
             source = (folder / file).resolve()
             if not source.is_file() or not source.is_relative_to(folder.resolve()):
                 result["file not in the export"] += 1
@@ -64,9 +64,9 @@ def import_export(folder: Path, store: NoteStore, chats: set[int]) -> Counter:
             post["path"] = str(store.files / post["sha"][:20])
             shutil.copyfile(source, post["path"])
         when = datetime.fromtimestamp(int(message["date_unixtime"]), timezone.utc).isoformat()
-        number = message["id"] - 1000000000 if small and message["id"] > 0 else message["id"]
+        number, answered = (n - 1000000000 if small and n > 0 else n for n in (message["id"], message.get("reply_to_message_id", 0)))
         known = store.has(chat_id, number) or (joined and when >= joined)  # a post the bot already saw stays as it is
-        added = not known and store.add(chat_id, number, when, name=name, caption=text, **post)
+        added = not known and store.add(chat_id, number, when, name=name, caption=text, reply_to=answered, **post)
         result["added" if added else "already there"] += 1
     return result
 
@@ -74,7 +74,8 @@ def import_export(folder: Path, store: NoteStore, chats: set[int]) -> Counter:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", type=Path, help="the export folder with result.json")
+    folder = parser.parse_args().folder
     store = NoteStore(DATA_DIR / "notes")
     chats = load_settings().notes_chats | store.watched()
-    for what, count in import_export(parser.parse_args().folder, store, chats).items():
+    for what, count in import_export(folder, store, chats).items():
         print(f"{what}: {count}")

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import AsyncIterator
 
 from agents import prompts
-from agents.librarian import Librarian, excerpts, is_armenian
+from agents.librarian import Librarian, excerpts, is_armenian, possible_languages
 from llm_backend import AnswerCutOff
 from tools import notes
 from tools.notes import Found
@@ -60,6 +60,13 @@ class Question:
         listed = "\n".join(f"{n}) {self.options[i]}" for n, i in enumerate(self.order, start=1))
         key = f"\nRight answer: {self.order.index(0) + 1}) {self.options[0]}\nWhy: {self.why}" if with_key else ""
         return f"{self.text}\n{listed}{key}"
+
+    def record(self, chosen: str) -> dict:
+        """For a report about this question."""
+        return {
+            "kind": "quiz", "question": self.text, "answer": f"{self.options[0]} ({self.why})", "chosen": chosen, "options": self.options, "topic": self.topic,
+            "excerpts": [{"message": f.post.message_id, "chat": f.post.chat_id, "title": f.section, "place": f.place, "text": f.text} for f in self.pages],
+        }
 
 
 @dataclass
@@ -111,8 +118,11 @@ class QuizMaker:
 
     # ---------------------------------------------------------- questions
 
-    async def questions(self, topics: list[Topic], chats: set[int], count: int, shortage: Shortage) -> AsyncIterator[Question]:
-        """Up to `count` questions, one topic after another. Each is given out as soon as it is ready."""
+    async def questions(self, topics: list[Topic], chats: set[int], count: int, shortage: Shortage, language: str = "") -> AsyncIterator[Question]:
+        """Up to `count` questions, one topic after another. Each is given out as soon as it is ready.
+
+        Without a `language`, they are in the language of the notes.
+        """
         left = random.sample(topics, len(topics))
         spare: dict[str, list[Question]] = {}
         asked: dict[str, list[str]] = {}
@@ -125,7 +135,7 @@ class QuizMaker:
                 self.writing += 1
                 try:
                     async with self.turn:
-                        ready = await self._write(topic, chats, asked.setdefault(topic.name, []), tries[topic.name])
+                        ready = await self._write(topic, chats, asked.setdefault(topic.name, []), tries[topic.name], language)
                 finally:
                     self.writing -= 1
                 tries[topic.name] += 1
@@ -140,7 +150,9 @@ class QuizMaker:
             if tries[topic.name] < TRIES:
                 left.append(topic)  # its next turn comes after all other topics
 
-    async def _write(self, topic: Topic, chats: set[int], asked: list[str], strange_words: int = 0) -> list[Question] | None:
+    async def _write(
+        self, topic: Topic, chats: set[int], asked: list[str], strange_words: int = 0, language: str = ""
+    ) -> list[Question] | None:
         """`strange_words`: how many unknown words a question may have. Each new try is less strict, or a
         subject with words that are missing in the dictionary would never get a question."""
         try:
@@ -152,8 +164,8 @@ class QuizMaker:
         pages = found
         written = topic.name + "".join(f.text for f in found)
         found, text, photos = _look(found) if await self.llm.can_see() else (found, excerpts(found), [])
-        armenian = is_armenian(written)
-        language = "Armenian" if armenian else "Russian" if re.search("[А-Яа-я]", written) else "English"
+        language = language or ("Armenian" if is_armenian(written) else "Russian" if re.search("[А-Яа-я]", written) else "English")
+        armenian = language == "Armenian"
         try:
             reply = await self.llm.generate_json(
                 prompts.quiz(topic.name, text, language, asked, photos), prompts.quiz_schema(armenian), 0.4, 1300, "quiz"
@@ -179,7 +191,7 @@ class QuizMaker:
         logger.info("Topic '%s': %s of %s questions are good", topic.name[:40], len(good), len(reply["items"]))
         return good
 
-    async def help(self, message: str, open_question: Question | None, answered: Question | None) -> str:
+    async def help(self, message: str, open_question: Question | None, answered: Question | None, language: str = "") -> str:
         """Answers a message during a quiz. It reads only the pages of the question and searches nothing.
 
         While a question waits for an answer, the model does not even get its pages, or it lets the answer slip out.
@@ -188,8 +200,8 @@ class QuizMaker:
         if answered and not open_question:
             _, text, photos = _look(answered.pages) if await self.llm.can_see() else (None, excerpts(answered.pages), [])
         reply = await self.llm.generate_json(
-            prompts.quiz_help(message, text, open_question.shown(False) if open_question else "", answered.shown(True) if answered else "", photos),
-            prompts.help_schema(is_armenian(message)), 0, 700, "quiz help",
+            prompts.quiz_help(message, text, open_question.shown(False) if open_question else "", answered.shown(True) if answered else "", photos, language),
+            prompts.help_schema(possible_languages(message, language)), 0, 700, "quiz help",
         )
         if open_question and reply["wants"] == "to know the right answer":
             return CHOOSE_FIRST[reply["language"]]

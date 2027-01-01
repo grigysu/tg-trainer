@@ -13,6 +13,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterator
 
 import pymupdf
 
@@ -47,9 +48,6 @@ class Deck:
     def numbers(self) -> set[int]:
         return {s.number for s in self.slides}
 
-    def get(self, number: int) -> Slide | None:
-        return next((s for s in self.slides if s.number == number), None)
-
     def as_text(self, numbers: list[int] | None = None) -> str:
         chosen = [s for s in self.slides if numbers is None or s.number in numbers]
         return "\n\n".join(f"[slide {s.number}]\n{s.text or '(image only)'}" for s in chosen)
@@ -65,14 +63,14 @@ def parse_slides(path: str | Path, display_name: str | None = None, max_pages: i
     if b"%PDF" in head:
         return _parse_pdf(path, name, max_pages)
     if head.startswith(b"PK") and name.lower().endswith(".pptx"):
-        return _parse_pptx(path, name)
+        return _parse_pptx(path, name, max_pages)
     raise SlideError("This is not a PDF or PPTX file. Please upload lecture slides as PDF or PPTX.")
 
 
 def _parse_pdf(path: Path, name: str, max_pages: int) -> Deck:
     flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
     try:
-        with pymupdf.open(path, filetype="pdf") as doc:
+        with pymupdf.open(stream=path.read_bytes(), filetype="pdf") as doc:  # not the file itself, which can then be deleted
             if doc.needs_pass:
                 raise SlideError("This PDF is protected by a password. Please upload an unlocked copy.")
             if doc.page_count == 0:
@@ -112,14 +110,17 @@ def _page_text(page: pymupdf.Page, flags: int) -> str:
     return "\n".join(lines)
 
 
-def _parse_pptx(path: Path, name: str) -> Deck:
+def _parse_pptx(path: Path, name: str, max_pages: int) -> Deck:
     from pptx import Presentation
+    from pptx.shapes.picture import Picture
 
     try:
         deck = Presentation(str(path))
     except Exception as exc:
         raise SlideError("I could not open this PPTX. The file looks damaged.") from exc
 
+    if len(deck.slides) > max_pages:
+        raise SlideError(f"This PPTX has {len(deck.slides)} slides. The limit is {max_pages}.")
     slides = []
     for i, slide in enumerate(deck.slides, start=1):
         lines: list[str] = []
@@ -128,8 +129,8 @@ def _parse_pptx(path: Path, name: str) -> Deck:
         if title:
             lines.append(title)
         has_image = False
-        for shape in slide.shapes:
-            has_image = has_image or shape.shape_type == 13  # 13 = picture
+        for shape in _single_shapes(slide.shapes):
+            has_image = has_image or isinstance(shape, Picture)
             if shape.has_text_frame and shape != title_shape:
                 lines += [p.text for p in shape.text_frame.paragraphs]
             elif getattr(shape, "has_table", False) and shape.has_table:
@@ -137,6 +138,15 @@ def _parse_pptx(path: Path, name: str) -> Deck:
         lines = _clean_lines("\n".join(lines))
         slides.append(_make_slide(i, [i], lines, has_image))
     return _finish(name, slides, len(slides))
+
+
+def _single_shapes(shapes) -> Iterator:
+    """All shapes, also the ones inside groups."""
+    for shape in shapes:
+        if hasattr(shape, "shapes"):
+            yield from _single_shapes(shape.shapes)
+        else:
+            yield shape
 
 
 def _clean_lines(raw: str) -> list[str]:

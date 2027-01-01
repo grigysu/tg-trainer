@@ -58,10 +58,9 @@ EMAIL_SCHEMA = _obj(subject=STR, body=STR)
 # a word). This pattern lets the server produce only whole Armenian words or whole Latin words.
 _SIGN = "[ 0-9.,:;()/%+=*'\u00ab\u00bb\u2013\u2014\u2019\u0589\u055a-\u055f\u058a?!&-]"
 _WORD = "([\u0531-\u0556\u0561-\u0587]+|[A-Za-z]+)"
-ARMENIAN_TEXT = {"type": "string", "pattern": f"^{_SIGN}*{_WORD}({_SIGN}+{_WORD})*{_SIGN}*$"}
-# Answers from notes can have formulas, so they also need signs like ^ < > ² √ and Greek letters.
+# Lessons and answers can have formulas, so they also need signs like ^ < > ² √ and Greek letters.
 _MATH = _SIGN[:-2] + "^_<>≤≥≠≈²³·√∂∇∫Α-Ωα-ω-]"
-ARMENIAN_ANSWER = {"type": "string", "pattern": f"^{_MATH}*{_WORD}({_MATH}+{_WORD})*{_MATH}*$"}
+ARMENIAN_TEXT = {"type": "string", "pattern": f"^{_MATH}*{_WORD}({_MATH}+{_WORD})*{_MATH}*$"}
 TRANSLATION_SCHEMA = _obj(items=_list(_obj(id=INT, text=ARMENIAN_TEXT), 1, 40))
 
 
@@ -173,7 +172,8 @@ def translate(items: str, terms: str) -> list[dict]:
     return chat(
         "Translate every numbered text from English into Eastern Armenian (modern spelling, as used in Armenia). "
         "Write natural, correct academic Armenian, not word for word. Keep the numbers and return every item.\n"
-        "Keep names of tools, models and datasets in Latin letters. Keep slide numbers and formulas as they are."
+        "Keep names of tools, models and datasets in Latin letters. Keep slide numbers and formulas as they are. "
+        "The word lecture is դասախոսություն."
         + (f"\nDo not translate these terms, write them in English with Armenian endings after a hyphen "
            f"(for example: backbone-ը, fine-tuning-ի): {terms}" if terms else "")
         + f"\n\nTEXTS\n{items}"
@@ -205,11 +205,11 @@ DESCRIBE_SCHEMA = _obj(
 
 def answer_schema(armenian: bool) -> dict:
     """The order matters: first look for places, then answer, then judge. Judging first gave too many refusals."""
-    return _obj(excerpts=_list(INT, 0, 6), answer=ARMENIAN_ANSWER if armenian else STR, found={"type": "boolean"})
+    return _obj(excerpts=_list(INT, 0, 6), answer=ARMENIAN_TEXT if armenian else STR, found={"type": "boolean"})
 
 
 def quiz_schema(armenian: bool) -> dict:
-    text = ARMENIAN_ANSWER if armenian else STR
+    text = ARMENIAN_TEXT if armenian else STR
     return _obj(items=_list(_obj(source=INT, question=text, correct=text, wrong=_list(text, 3, 3), why=text), 0, 2))
 
 
@@ -235,6 +235,8 @@ SOLVE_SCHEMA = _obj(correct=_list(INT, 0, 4))
 
 
 def _with_pictures(task: str, pictures: list[bytes]) -> list[dict]:
+    if not pictures:
+        return chat(task, NOTES_SYSTEM)
     images = [{"type": "image_url", "image_url": {"url": _data_url(picture)}} for picture in pictures]
     return [{"role": "system", "content": NOTES_SYSTEM}, {"role": "user", "content": [*images, {"type": "text", "text": task}]}]
 
@@ -275,15 +277,16 @@ Which answers are right according to the notes? List the numbers of ALL right an
     )
 
 
-def help_schema(armenian: bool) -> dict:
+def help_schema(languages: list[str]) -> dict:
+    """`languages`: what the message can be written in."""
     return _obj(
-        language={"type": "string", "enum": ["Armenian"] if armenian else ["English", "Russian", "Armenian"]},
+        language={"type": "string", "enum": languages},
         wants={"type": "string", "enum": ["translation", "explanation", "to know the right answer", "something else"]},
-        reply=ARMENIAN_ANSWER if armenian else STR,
+        reply=ARMENIAN_TEXT if languages == ["Armenian"] else STR,
     )
 
 
-def quiz_help(message: str, excerpts: str, open_question: str, answered: str, pictures: list[bytes] = ()) -> list[dict]:
+def quiz_help(message: str, excerpts: str, open_question: str, answered: str, pictures: list[bytes] = (), chosen: str = "") -> list[dict]:
     """`open_question` waits for an answer and has no key. `answered` is an earlier one, with its key."""
     parts = []
     if answered:
@@ -300,7 +303,7 @@ Rules
 - You may explain terms with your own knowledge of the subject. If there are notes below, nothing may contradict them.
 - Do only what the message asks for.
 - If the student asks for a translation, translate the question and all four answers, in the same order.
-- language: first name the language of the message. The language of the quiz and of the notes does not matter. "inch e", "inchu" is Armenian in Latin letters.
+- language: first name the language of the message. The language of the quiz and of the notes does not matter. "inch e", "inchu" is Armenian in Latin letters.{_when_unclear(chosen)}
 - wants: what the student wants. Questions like "is it 2?" or "which one is right?" want to know the right answer.
 - reply: write it in that language. An English message gets an English reply, even about an Armenian quiz.
 - 1 to 6 short sentences. Write formulas as plain text, never LaTeX.{secret}
@@ -361,12 +364,18 @@ FILE NAME: {name or "(a message)"}
     )
 
 
-def plan_search(question: str, topics: list[str]) -> list[dict]:
+def _when_unclear(language: str) -> str:
+    """The chosen language counts only when a message does not show its own."""
+    return f" If the message is only a name, a term or a formula, so that its language is not clear, choose {language}." if language else ""
+
+
+def plan_search(question: str, topics: list[str], language: str = "") -> list[dict]:
+    """`language` is the one the person chose at /start."""
     listed = "\n".join(f"{i}. {t}" for i, t in enumerate(topics, start=1)) or "(none)"
     return chat(
         f"""Prepare a search in course notes for this question.
 
-- language: the language the person writes in. "inch e", "vonc", "inchu" is Armenian in Latin letters.
+- language: the language the person writes in. "inch e", "vonc", "inchu" is Armenian in Latin letters.{_when_unclear(language)}
 - armenian, english, russian: 3 to 8 search words in each language: the terms from the question and close synonyms, without filler words. Write Armenian in Armenian letters.
 - topics: the numbers of up to 3 topics from the list that most likely contain the answer, best first. Leave it empty if no topic fits or if the question is about all notes.
 
@@ -401,10 +410,7 @@ EXCERPTS
 {excerpts}
 
 QUESTION: {question}"""
-    if not pictures:
-        return chat(task, NOTES_SYSTEM)
-    images = [{"type": "image_url", "image_url": {"url": _data_url(picture)}} for _, picture in pictures]
-    return [{"role": "system", "content": NOTES_SYSTEM}, {"role": "user", "content": [*images, {"type": "text", "text": task}]}]
+    return _with_pictures(task, [picture for _, picture in pictures])
 
 
 def describe(picture: bytes, title: str, above: str, below: str) -> list[dict]:
@@ -419,10 +425,7 @@ def describe(picture: bytes, title: str, above: str, below: str) -> list[dict]:
 CHAPTER: {title or "(none)"}
 POST ABOVE: {above or "(none)"}
 POST BELOW: {below or "(none)"}"""
-    return [
-        {"role": "system", "content": NOTES_SYSTEM},
-        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _data_url(picture)}}, {"type": "text", "text": task}]},
-    ]
+    return _with_pictures(task, [picture])
 
 
 def _data_url(picture: bytes) -> str:
@@ -435,7 +438,4 @@ def read_picture(picture: bytes) -> list[dict]:
         "Copy all text from this picture of course notes, in its own language, line by line. Write formulas as plain text. "
         "Then describe each diagram in one sentence. Write [unclear] for words you cannot read. Add no comments."
     )
-    return [
-        {"role": "system", "content": NOTES_SYSTEM},
-        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _data_url(picture)}}, {"type": "text", "text": task}]},
-    ]
+    return _with_pictures(task, [picture])

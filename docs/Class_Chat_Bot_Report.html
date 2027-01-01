@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ask Your Class Chat</title>
+<!-- PDF: chrome --headless --no-pdf-header-footer --print-to-pdf=docs/Class_Chat_Bot_Report.pdf docs/Class_Chat_Bot_Report.html -->
+<style>
+@page { size: A4; margin: 17mm 18mm 18mm; @bottom-right { content: counter(page); font: 9pt "Segoe UI", sans-serif; color: #777; } }
+:root { --ink: #191919; --soft: #5c5c5c; --line: #dcdfe4; --wash: #f4f6f9; --ask: #257de0; --askink: #1559a8; --askwash: #e9f2fd; --quiz: #f47230; --quizink: #b04510; --quizwash: #fef0e8; --plan: #00b894; --planink: #00755e; --planwash: #e3f7f2; --c: var(--ask); --ci: var(--askink); --cw: var(--askwash); }
+* { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { margin: 0 auto; max-width: 174mm; font: 11pt/1.5 "Segoe UI", "Noto Sans Armenian", sans-serif; color: var(--ink); }
+p { margin: 0 0 3mm; }
+h1 { font-size: 34pt; line-height: 1.1; margin: 2mm 0 3mm; letter-spacing: -.02em; }
+h2 { font-size: 24pt; line-height: 1.15; margin: 0 0 3mm; color: var(--ci); letter-spacing: -.01em; }
+h3 { font-size: 15pt; line-height: 1.25; margin: 0 0 2mm; }
+.sub { font-size: 14pt; line-height: 1.4; color: var(--soft); margin-bottom: 6mm; }
+.meta { font-size: 9.5pt; color: var(--soft); }
+.lead { font-size: 12.5pt; line-height: 1.5; }
+.part { break-before: page; }
+.quiz { --c: var(--quiz); --ci: var(--quizink); --cw: var(--quizwash); }
+.plan { --c: var(--plan); --ci: var(--planink); --cw: var(--planwash); }
+.tag { display: inline-block; background: var(--c); color: #fff; font-weight: 600; font-size: 9.5pt; padding: .6mm 3mm; border-radius: 10mm; margin-bottom: 2mm; }
+.quiz .tag { background: var(--quizink); } .plan .tag { background: var(--planink); }
+.idea { break-inside: avoid; margin: 5.5mm 0 0; padding-top: 5mm; border-top: .3mm solid var(--line); }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 7mm; align-items: start; } .two p { margin-bottom: 2mm; }
+.wide { display: grid; grid-template-columns: 5fr 6fr; gap: 7mm; align-items: center; }
+.box { background: var(--wash); border-radius: 3mm; padding: 4mm; font-size: 9.5pt; line-height: 1.4; }
+.box p { margin: 0 0 1.5mm; } .box p:last-child { margin: 0; }
+.cap { font-size: 8.8pt; line-height: 1.4; color: var(--soft); margin: 2mm 0 0; }
+.b { background: #fff; border: .25mm solid var(--line); border-radius: 3mm 3mm 3mm .8mm; padding: 1.6mm 3mm; margin: 0 0 1.8mm; width: fit-content; max-width: 94%; }
+.b.me { margin-left: auto; background: var(--cw); border-color: transparent; border-radius: 3mm 3mm .8mm 3mm; }
+.b b { color: var(--ci); }
+.b.off { color: #9a9a9a; text-decoration: line-through; }
+.b small, .en { color: var(--soft); font-size: 8.8pt; }
+.photo { display: inline-block; vertical-align: middle; }
+.arrow { text-align: center; color: var(--c); font-size: 15pt; line-height: 1; }
+.hero { display: grid; grid-template-columns: 1fr 8mm 1.18fr; gap: 2mm; align-items: center; margin: 2mm 0 1mm; }
+.hero .box h4, .label { margin: 0 0 2mm; font-size: 9pt; font-weight: 600; color: var(--ci); }
+.poll div { border: .25mm solid var(--line); background: #fff; border-radius: 2mm; padding: 1.1mm 2.5mm; margin-top: 1.2mm; }
+.poll div.ok { border-color: var(--planink); background: var(--planwash); font-weight: 600; }
+.vote { display: grid; grid-template-columns: 6mm 1fr; gap: 1.6mm 2mm; align-items: start; }
+.y, .n { font-weight: 700; font-size: 12pt; line-height: 1.1; } .y { color: var(--planink); } .n { color: #c0302f; }
+.book { background: #fff; border-left: 1.2mm solid var(--c); border-radius: 0 2mm 2mm 0; padding: 2.4mm 3mm; margin-bottom: 2.4mm; }
+.form { background: #fff; border: .25mm solid var(--line); border-radius: 2mm; padding: 2mm 3mm; margin-bottom: 1.4mm; display: flex; justify-content: space-between; gap: 3mm; }
+.steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3mm; margin: 3mm 0; counter-reset: s; }
+.steps div { background: var(--cw); border-radius: 3mm; padding: 3mm; font-size: 9.8pt; line-height: 1.4; }
+.steps div::before { counter-increment: s; content: counter(s); display: block; font-size: 17pt; font-weight: 700; color: var(--ci); line-height: 1.1; margin-bottom: 1mm; }
+.tries { margin: 2mm 0 3mm; } .tries div { padding: 2.2mm 3mm; } .tries div::before { display: none; } .tries b { display: block; font-size: 12pt; color: var(--ci); }
+.dots { display: flex; flex-wrap: wrap; gap: 1.6mm; margin: 1mm 0; } .dots i { width: 5.4mm; height: 5.4mm; border-radius: 1.2mm; background: #d5d9df; } .dots i.k { background: var(--c); }
+.word { font-size: 15pt; } .word s { color: #c0302f; } .word b { color: var(--planink); }
+table { border-collapse: collapse; width: 100%; font-size: 10pt; line-height: 1.4; } td { padding: 1.8mm 2mm; border-bottom: .25mm solid var(--line); vertical-align: top; } td:first-child { font-weight: 600; width: 38mm; }
+.src { font-size: 9.3pt; line-height: 1.45; padding-left: 5mm; margin: 0; } .src li { margin-bottom: 1mm; }
+a { color: var(--askink); }
+.toc { margin-top: 8mm; } .toc div { display: grid; grid-template-columns: 42mm 1fr auto; gap: 4mm; align-items: baseline; border-left: 1.4mm solid var(--c); padding: 2mm 0 2mm 4mm; margin-bottom: 3mm; } .toc b { font-size: 12.5pt; color: var(--ci); } .toc i { font-style: normal; color: var(--soft); font-size: 9.5pt; }
+.plan.part { break-before: auto; break-inside: auto; margin-top: 8mm; border-top: .3mm solid var(--line); padding-top: 6mm; }
+.fresh { break-before: page; }
+svg text { font-family: "Segoe UI", sans-serif; }
+</style>
+</head>
+<body>
+
+<p class="meta">Grigor Grigoryan · Natural Language Processing · December 2026</p>
+<h1>Ask Your Class Chat</h1>
+<p class="sub">A Telegram bot that remembers what a class posts, answers questions about it, and quizzes you before the exam</p>
+
+<p class="lead">A class chat slowly collects a whole course: photos of book pages and the blackboard, PDFs, deadlines, small talk. Before an exam it is all there, and it is hard to find anything.</p>
+<p class="lead">The bot joins the chat and saves the useful posts. It reads the text in photos and files, and sorts everything by topic. Later, anyone in the chat can ask it a question and see the original posts behind the answer, or take a quiz about the notes.</p>
+
+<div class="hero">
+  <div class="box">
+    <h4>What people post</h4>
+    <div class="b"><b>3. Սեփական ժամանակ</b><br><small>“Proper time”, a title</small></div>
+    <div class="b"><svg class="photo" width="118" height="70" viewBox="0 0 118 70"><rect width="118" height="70" rx="5" fill="#ece7da"/><g stroke="#8b8471" stroke-width="2"><path d="M10 13h98M10 22h90M10 31h96M10 54h98M10 62h60"/></g><text x="12" y="46" font-size="8.6" fill="#4b4637" font-style="italic">dt′ = dt √(1 − v²/c²)</text></svg><br><small>a photo of a Russian book page</small></div>
+    <div class="b off">shat mersi 😂</div>
+    <p class="cap" style="margin:0">“Thanks a lot” is not worth keeping. The model decides that, and the message is dropped.</p>
+  </div>
+  <div class="arrow">➜</div>
+  <div>
+    <div class="box" style="margin-bottom:3mm">
+      <h4>Ask</h4>
+      <div class="b me">How much slower does a moving clock run?</div>
+      <div class="b" style="margin-bottom:0">Moving clocks run slower than stationary ones: dt′ = dt · √(1 − v²/c²)<br><small>from 3. Սեփական ժամանակ</small></div>
+    </div>
+    <div class="box quiz poll">
+      <h4>Quiz</h4>
+      <b>How does the proper time of a moving object compare with the time of a system at rest?</b>
+      <div>It is always greater</div><div class="ok">✓ It is always smaller</div><div>It is equal</div><div>It changes irregularly</div>
+    </div>
+  </div>
+</div>
+<p class="cap">The question, the answer and the quiz are real and come from my physics chat. The answer is shortened, the quiz is translated from Armenian, and the photo is a drawing.</p>
+
+<div class="toc">
+  <div style="--c:var(--ask);--ci:var(--askink)"><b>Asking the chat</b><span>How the bot finds one page among hundreds of messages</span><i>page 2</i></div>
+  <div style="--c:var(--quiz);--ci:var(--quizink)"><b>The quiz</b><span>How a small model finds its own bad questions</span><i>page 4</i></div>
+  <div style="--c:var(--plan);--ci:var(--planink)"><b>Lesson plans</b><span>How the bot helps the person who teaches</span><i>page 5</i></div>
+</div>
+
+<!-- ============================================================ ASK -->
+<section class="part">
+<span class="tag">Part 1</span>
+<h2>Asking the chat</h2>
+<p class="lead">Once the model has the right page in front of it, it usually answers well. The hard part is finding that page among hundreds of messages, in three languages, with photos and jokes in between. These are the ideas that helped most.</p>
+
+<div class="idea wide">
+  <div>
+    <h3>A chat is a book</h3>
+    <p>People post the way they teach: first a title, then the pages. So the bot reads the chat like a book. A title starts a chapter, and everything below it belongs to that chapter, even a photo without one readable word.</p>
+    <p>At first, 30 minutes of silence also started a new chapter. That was a mistake, because one lecture is often posted over many hours. Now silence means nothing.</p>
+  </div>
+  <div class="box" style="display:grid;grid-template-columns:1fr 7mm 1fr;gap:1.5mm;align-items:center">
+    <div><div class="b"><b>3. Proper time</b></div><div class="b">photo</div><div class="b">photo</div><p class="cap" style="margin:0 0 1.8mm;text-align:center">three hours later</p><div class="b">photo</div><div class="b" style="margin:0"><b>4. Lorentz …</b></div></div>
+    <div class="arrow">➜</div>
+    <div><div class="book"><b>Chapter 3</b><br>Proper time<br><span class="en">pages 1 to 3</span></div><div class="book" style="margin:0"><b>Chapter 4</b><br>Lorentz transformations<br><span class="en">…</span></div></div>
+  </div>
+</div>
+
+<div class="idea wide">
+  <div>
+    <h3>Unreadable photos count too</h3>
+    <p>The model can’t read real handwriting. Once it invented a formula, repeated it until it ran out of space, and all the photos behind that page had to wait.</p>
+    <p>Now the bot notices the loop and writes a short description, with the help of the title above and the posts around it. So the photo can still be found, and you are told to look at it yourself.</p>
+  </div>
+  <div class="box" style="display:grid;grid-template-columns:27mm 1fr;gap:4mm;align-items:center">
+    <svg viewBox="0 0 100 124" width="100%"><rect width="100" height="124" rx="5" fill="#fff" stroke="#dcdfe4"/><g fill="none" stroke="#5a6478" stroke-width="1.6" stroke-linecap="round"><path d="M10 16c4-6 6 5 10 0s5 4 9-1 7 6 12 0 8 3 12-2 9 5 14 0"/><ellipse cx="24" cy="34" rx="11" ry="4"/><path d="M13 34v24a11 4 0 0 0 22 0V34M44 40c5-7 6 6 11 0s6 5 11-1 8 6 14 0M44 54c4-5 7 5 11 0s8 4 12-1"/><circle cx="26" cy="86" r="14"/><circle cx="26" cy="86" r="6"/><path d="M26 86l15-9M50 78c5-7 6 6 11 0s6 5 11-1 8 6 14 0M50 92c4-5 7 5 11 0s8 4 12-1M12 112c5-6 7 5 12 0s7 5 12 0 8 4 13-1 8 5 13 0 9 4 14-1"/></g></svg>
+    <div><p class="label">What the bot wrote about such a page</p><p>“… sketches regarding electric fields and potentials for various charge distributions, including cylinders and spheres.”</p><p class="en">That is right. Other descriptions are too general to help.</p></div>
+  </div>
+</div>
+
+<div class="idea two">
+  <div>
+    <h3>Replies keep their question</h3>
+    <p>“Python kam C++” says little alone. Telegram knows which message it answers, so the bot stores both together.</p>
+    <div class="box"><p class="en">inch lezvov karanq grenq? (Which language can we write in?)</p><p><b>Python kam C++</b> <span class="en">(Python or C++)</span></p></div>
+  </div>
+  <div>
+    <h3>You see only your own chats</h3>
+    <p>A chat is stored once for all its members. For every question, the bot asks Telegram which chats you are in right now. Join one, and you can search all its collected notes. Leave it, and you can’t any more.</p>
+  </div>
+</div>
+<div class="idea">
+  <h3>Four searches vote</h3>
+  <div class="wide">
+    <div>
+      <p>In a chat made up for testing, someone asks “erb a mijankyaly?”. That is Armenian in Latin letters for “when is the midterm?”.</p>
+      <p>The bot searches in four ways at once, and each way makes its own ranking. Here one of them is wrong: the model takes the word for “median” and looks under Sorting. The other three find the right message and outvote it.</p>
+    </div>
+    <div class="box">
+      <div class="b me">erb a mijankyaly?</div>
+      <div class="vote">
+        <span class="y">✓</span><span><b>Words</b>, also translated by the model</span>
+        <span class="y">✓</span><span><b>Meaning</b> of the question</span>
+        <span class="y">✓</span><span><b>Meaning</b> of its Armenian translation</span>
+        <span class="n">✗</span><span><b>Topics</b> chosen by the model: “Sorting”</span>
+      </div>
+      <div class="b" style="margin:2.5mm 0 0">Առաջին միջանկյալը կլինի նոյեմբերի 14-ին, 305 լսարանում<br><small>The first midterm will be on 14 November, in room 305</small></div>
+    </div>
+  </div>
+  <svg viewBox="0 0 660 168" width="100%" style="margin-top:2.5mm" role="img" aria-label="Bar chart: the right place came first for 30, 39, 46, 46 and 53 of 65 questions">
+    <text x="0" y="14" font-size="13.5" font-weight="600" fill="#191919">How often the right place came first, out of 65 test questions</text>
+    <g font-size="12.5" fill="#191919">
+      <text x="222" y="45" text-anchor="end">Words of the question</text><text x="222" y="73" text-anchor="end">Words, also translated</text><text x="222" y="101" text-anchor="end">Meaning of the question</text><text x="222" y="129" text-anchor="end">Meaning of the translation</text><text x="222" y="157" text-anchor="end" font-weight="700">All four together</text>
+    </g>
+    <g fill="#b9c0ca"><path d="M232 32h175.4a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H232z"/><path d="M232 60h229.2a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H232z"/><path d="M232 88h271.1a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H232z"/><path d="M232 116h271.1a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H232z"/></g>
+    <path d="M232 144h312.9a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H232z" fill="#257de0"/>
+    <g font-size="12.5" fill="#191919"><text x="418" y="46">30</text><text x="472" y="74">39</text><text x="514" y="102">46</text><text x="514" y="130">46</text><text x="556" y="158" font-weight="700">53</text></g>
+    <path d="M232 28v138" stroke="#9aa1ab" stroke-width="1"/>
+  </svg>
+  <p class="cap">48 questions about Armenian Wikipedia articles and 17 about my physics chat. The model reads the best eight places, and the right one was among them for 64 of the 65 questions. The fourth search, by topics, was not tested alone.</p>
+</div>
+
+<div class="idea wide">
+  <div>
+    <h3>Look first, judge last</h3>
+    <p>For a while the bot said “not in the notes” with the right message in front of it.</p>
+    <p>The model fills in a small form for each answer, and the first field was “found: yes or no”. So it judged before it had looked. I moved that field to the end, and the same model found the date of the midterm.</p>
+    <p>A button under each answer shows the original posts, because a photo can be misread.</p>
+  </div>
+  <div class="box" style="display:grid;grid-template-columns:4fr 6fr;gap:4mm">
+    <div><p class="label" style="color:#c0302f">Before</p><div class="form"><span>1. Found?</span><b>no</b></div><div class="form"><span>2. Answer</span><b>–</b></div></div>
+    <div><p class="label" style="color:#00755e">After</p><div class="form"><span>1. Looks at</span><b>message 2</b></div><div class="form"><span>2. Answer</span><b>14 Nov, 305</b></div><div class="form"><span>3. Found?</span><b>yes</b></div></div>
+  </div>
+</div>
+
+</section>
+
+<!-- ============================================================ QUIZ -->
+<section class="part quiz">
+<span class="tag">Part 2</span>
+<h2>The quiz</h2>
+<p class="lead">A quiz turns the task around. There is no question to search with, so the bot goes from topic to topic and has to invent the questions itself. A small model invents many bad ones, and most of the work goes into throwing them away.</p>
+
+<div class="idea">
+  <h3>The bot takes its own exam</h3>
+  <div class="steps">
+    <div>It reads two or three neighbouring pages of one topic.</div>
+    <div>It writes two questions with four answers each.</div>
+    <div>It solves them twice, without the key and in a different order.</div>
+    <div>A question stays only if it finds the same single answer both times.</div>
+  </div>
+  <div class="wide">
+    <div>
+      <p>This catches the most annoying kind of quiz question, the one with two right answers. The bot may name several, and then the question is dropped.</p>
+      <div class="dots"><i class="k"></i><i class="k"></i><i class="k"></i><i class="k"></i><i class="k"></i><i class="k"></i><i class="k"></i><i class="k"></i><i class="k"></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <p class="cap">In the first test, 9 of 16 questions passed.</p>
+    </div>
+    <div class="box poll">
+      <p class="label" style="color:#c0302f">Dropped</p>
+      <b>Which way does the Poynting vector point?</b>
+      <div class="ok">✓ Along the wave <span class="en">(the key)</span></div>
+      <div class="ok">✓ Perpendicular to H <span class="en">(also true)</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="idea">
+  <h3>Invented words get caught</h3>
+  <div class="wide">
+    <div>
+      <p>The model’s Armenian looks right, but some words don’t exist. Of 40 questions made without a check, 22 had at least two unknown words.</p>
+      <p>Now the bot looks up each word of four letters or more. At first, a question with an unknown word is thrown away.</p>
+    </div>
+    <div class="box">
+      <div style="display:grid;grid-template-columns:1fr 1fr;text-align:center;margin-bottom:3mm"><div><p class="word" style="margin:0"><s>ուղղահարթ</s></p><p class="en">what the model wrote</p></div><div><p class="word" style="margin:0"><b>ուղղահայաց</b></p><p class="en">“perpendicular”, the real word</p></div></div>
+      <p class="label" style="margin-bottom:1mm">Where the bot looks</p>
+      <p>1. An Armenian dictionary with rules for word endings<br>2. A list of about 1,400 loanwords, like “վեկտոր” (vector)<br>3. The words people typed in the chat</p>
+    </div>
+  </div>
+  <p style="margin:3mm 0 0">If no question about a topic passes, the bot tries again and is a little less strict:</p>
+  <div class="steps tries">
+    <div><b>1st try</b>no unknown word is allowed</div>
+    <div><b>2nd try</b>one unknown word is allowed</div>
+    <div><b>3rd try</b>two unknown words are allowed</div>
+    <div><b>Then</b>the topic is left out of the quiz</div>
+  </div>
+  <p style="margin:0">It has to give way a little, because the dictionary also lacks real words, such as “համատեքստում” (in the context). The price is that an invented word can sometimes slip through.</p>
+</div>
+
+<div class="idea wide">
+  <div>
+    <h3>It says when a topic is missing</h3>
+    <p>You can send your own list of topics, for example the questions for an exam. The first version was asked for quantum computers and made a question about the energy of a field, because a search always returns something.</p>
+    <p>Now the model first says what each excerpt is about, and only then which ones teach the topic. In a test with 8 topics from my notes and 8 others, it was right all 16 times.</p>
+  </div>
+  <div class="box">
+    <div class="b me">Quantum computers<br>Poynting vector</div>
+    <p class="label" style="margin-top:3mm">What the search found for quantum computers</p>
+    <p>“Maxwell’s equations in vacuum”, “Four-vectors and tensors”, “Quadrupole moment”, “Polarized light production”</p>
+    <div class="vote" style="margin-top:3mm"><span class="n">✗</span><span><b>Quantum computers</b>: not in the notes</span><span class="y">✓</span><span><b>Poynting vector</b>: question made</span></div>
+  </div>
+</div>
+
+<div class="idea wide">
+  <div>
+    <h3>It keeps the answer to itself</h3>
+    <p>During the quiz you can write to the bot. It explains a word, translates the question, or tells you why an answer was wrong.</p>
+    <p>While a question is open, the model gets neither the key nor the page. When it had the page, the answer slipped out. It could still guess, so if you ask which one is right, you get a fixed reply.</p>
+  </div>
+  <div class="box">
+    <div class="b me">Which one is right?</div>
+    <div class="b">Please choose an answer in the quiz first. Then I can explain it.</div>
+    <div class="b me">translate the question to English please</div>
+    <div class="b" style="margin:0">How is the total electromagnetic energy (W) calculated in a medium? …</div>
+  </div>
+</div>
+</section>
+
+<!-- ============================================================ PLANS -->
+<section class="part plan">
+<span class="tag">Part 3</span>
+<h2>Lesson plans from slides</h2>
+<p class="lead">The bot also helps the person who teaches. Send it your slides, and you get a timed plan, exercises with answers and links. It is emailed only after you have seen it and agreed.</p>
+<div class="wide" style="margin-top:5mm">
+  <div>
+    <h3>The model writes, code checks</h3>
+    <p>A small model explains well, but it can’t be trusted with sums and links. So ordinary code checks everything that can be checked exactly, and sends the plan back if something is wrong.</p>
+    <p>From 12 slides, a 45-minute plan in English and Armenian took about two minutes.</p>
+  </div>
+  <div class="box"><div class="vote">
+    <span class="y">✓</span><span><b>Minutes.</b> A first draft had 40 minutes instead of 45. It was fixed before the preview.</span>
+    <span class="y">✓</span><span><b>Slide numbers.</b> A slide that doesn’t exist is removed.</span>
+    <span class="y">✓</span><span><b>Links.</b> The model never writes a link. It picks one from pages the bot has just opened.</span>
+  </div></div>
+</div>
+
+<div class="idea fresh" style="--ci:var(--ink);border:0;padding:0;margin:0">
+  <h2 style="font-size:19pt">What it can’t do yet</h2>
+  <div class="two">
+    <div>
+      <p><b>Perfect Armenian.</b> Answers still have misspelled words, and the dictionary checks only quiz questions, not explanations or normal answers. Ayb, a language model made for Armenian, invented far fewer words in a first test. It can’t read photos of Armenian pages, so the next step is to use both models together.</p>
+      <p><b>Handwriting.</b> The model can’t read it. Such a page is only found by its chapter and a rough description.</p>
+    </div>
+    <div>
+      <p><b>The past.</b> Telegram shows a bot only what is posted after it joins. Older posts have to be exported and imported.</p>
+      <p><b>Speed for many people.</b> One graphics card does all the work, so questions wait in line. A quiz question takes about 25 seconds to make, sometimes longer.</p>
+    </div>
+  </div>
+  <p>The tests are small, and the questions were written for them. They show that the ideas work, not how good the bot is in every class.</p>
+</div>
+
+<div class="idea" style="--ci:var(--ink)">
+  <h2 style="font-size:19pt">What is inside</h2>
+  <table>
+    <tr><td>Language model</td><td>Gemma 4 12B in llama.cpp. It reads photos too.</td></tr>
+    <tr><td>Search by meaning</td><td>Snowflake Arctic Embed L v2, one of the two best models for Armenian, and the easier one to run</td></tr>
+    <tr><td>Search by words</td><td>BM25 with short word pieces, which helps with Armenian endings</td></tr>
+    <tr><td>Storage</td><td>A SQLite file, and the original files next to it</td></tr>
+    <tr><td>Computer</td><td>RTX 5070 Ti graphics card with 16 GB</td></tr>
+    <tr><td>Tests</td><td>170 automatic tests with a simulated Telegram</td></tr>
+  </table>
+</div>
+
+<div class="idea" style="--ci:var(--ink)">
+  <h3>Where the ideas come from</h3>
+  <ul class="src">
+    <li>Giving each piece its context: Anthropic, <a href="https://www.anthropic.com/engineering/contextual-retrieval">Introducing Contextual Retrieval</a>, 2024</li>
+    <li>Letting rankings vote: Cormack, Clarke, Buettcher, <a href="https://doi.org/10.1145/1571941.1572114">Reciprocal Rank Fusion</a>, 2009</li>
+    <li>A quiz from topic to topic: Noorbakhsh et al., <a href="https://arxiv.org/abs/2502.12477">Savaal</a>, 2025</li>
+    <li>A model that checks its own questions: Wei, Stamper, Carvalho, <a href="https://arxiv.org/abs/2512.10110">Generate-Then-Validate</a>, 2026</li>
+    <li>Choosing the Armenian search model: Metric-AI, <a href="https://huggingface.co/spaces/Metric-AI/ArmBench-TextEmbed">ArmBench-TextEmbed</a></li>
+  </ul>
+  <p class="cap">The code and the text of this report were drafted with an AI coding assistant.</p>
+</div>
+</section>
+</body>
+</html>

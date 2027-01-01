@@ -11,17 +11,18 @@ import logging
 from itertools import groupby
 from pathlib import Path
 
-from telegram import Bot, InputMediaDocument, InputMediaPhoto
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument, InputMediaPhoto
 from telegram.error import BadRequest, Forbidden
 
 from tools.notes import NoteStore, Post, page_picture
 
 ALBUM = 10  # the most pictures or files Telegram puts into one album
+LINKS = 6  # buttons that open the chat
 
 logger = logging.getLogger("originals")
 
 
-async def send_originals(bot: Bot, to: int, places: list[tuple[Post, int]], store: NoteStore) -> None:
+async def send_originals(bot: Bot, to: int, places: list[tuple[Post, int]], store: NoteStore, first_line: str) -> None:
     """Sends one line and then the posts with the titles they belong to. `places` are posts with a PDF page number, or 0."""
     chats: dict[int, int] = {}  # the chat with the best place comes first
     wanted: dict[int, Post] = {}
@@ -34,7 +35,12 @@ async def send_originals(bot: Bot, to: int, places: list[tuple[Post, int]], stor
         if page:
             pages.setdefault(post.id, set()).add(page)
 
-    await bot.send_message(to, "📎 Sources")
+    places_in_chat = {}  # one button for each chapter; it opens the chat at the first post that was used
+    for post, _ in sorted(places, key=lambda x: (chats[x[0].chat_id], x[0].message_id)):
+        if post.link:
+            places_in_chat.setdefault(store.section_with(post).title or post.title, post.link)
+    buttons = [[InlineKeyboardButton(f"↗ {title}"[:60], url=link)] for title, link in list(places_in_chat.items())[:LINKS]]
+    await bot.send_message(to, first_line, reply_markup=InlineKeyboardMarkup(buttons) if buttons else None)
     run: list[Post] = []  # neighbours that go out together, or albums fall apart
     for post in sorted(wanted.values(), key=lambda p: (chats[p.chat_id], p.message_id)):
         if run and (run[-1].chat_id, run[-1].can_copy) != (post.chat_id, post.can_copy):

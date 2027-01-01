@@ -31,7 +31,7 @@ class Piece:
     chapter: tuple[int, int]  # chat and chapter number
     context: str  # chapter title, file name, and the message it answers
     topics: tuple[int, ...]
-    answers: int = 0  # position of the post it replies to, or -1
+    answers: int = -1  # position of the post it replies to, or -1
 
     @property
     def full_text(self) -> str:
@@ -49,7 +49,7 @@ class NoteIndex:
         self.words = WordIndex([p.full_text for p in pieces])
         self.keys = [text_key(model, p.full_text) for p in pieces]
         self._has = np.array([k in vectors for k in self.keys], dtype=bool)
-        size = len(next(iter(vectors.values()), b"")) // 4
+        size = max((len(vectors[k]) for k in self.keys if k in vectors), default=0) // 4  # other models have other sizes
         self._matrix = np.zeros((len(pieces), size), dtype=np.float32)
         for i, key in enumerate(self.keys):
             if self._has[i]:
@@ -105,9 +105,9 @@ def _best(scores, allowed: list[int]) -> list[int]:
     return sorted((i for i in allowed if scores[i] > 0), key=lambda i: -scores[i])[:RANK_DEPTH]
 
 
-def _fuse(rankings: list[list[int]]) -> dict[int, float]:
+def _fuse(rankings: list[list[int]], k: int = RRF_K) -> dict[int, float]:
     total: dict[int, float] = {}
     for ranking in rankings:
         for rank, i in enumerate(ranking):
-            total[i] = total.get(i, 0.0) + 1 / (RRF_K + rank)
+            total[i] = total.get(i, 0.0) + 1 / (k + rank)
     return total

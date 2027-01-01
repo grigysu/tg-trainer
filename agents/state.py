@@ -22,8 +22,8 @@ class State(str, Enum):
 # From each state, the states that may follow. Sending is reachable only through APPROVED.
 ALLOWED: dict[State, set[State]] = {
     State.EMPTY: {State.READY},
-    State.READY: {State.READY, State.ASKING, State.RUNNING},
-    State.ASKING: {State.READY, State.ASKING, State.RUNNING},
+    State.READY: {State.READY, State.ASKING, State.RUNNING, State.PREVIEW},  # back to an earlier preview
+    State.ASKING: {State.READY, State.ASKING, State.RUNNING, State.PREVIEW},
     State.RUNNING: {State.READY, State.PREVIEW},
     State.PREVIEW: {State.READY, State.ASKING, State.RUNNING, State.APPROVED},
     State.APPROVED: {State.READY, State.ASKING, State.RUNNING, State.PREVIEW, State.SENT},

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import io
 import re
+from datetime import datetime
 from html import escape
 
 import pymupdf
 
 from agents.state import LANGUAGES, Package
+from agents.texts import t
 
 LABELS = {
     "en": {
-        "plan": "Lesson plan", "audience": "Audience", "duration": "Duration", "min": "min", "source_file": "Slides",
+        "audience": "Audience", "duration": "Duration", "min": "min", "source_file": "Slides",
         "summary": "Summary", "concepts": "Main concepts", "prerequisites": "Prerequisites",
         "objectives": "Learning objectives", "timeline": "Timed plan", "teacher": "Teacher", "students": "Students",
         "exercises": "Exercises", "task": "Task", "answer": "Answer", "links": "Useful links", "slide": "slide",
@@ -23,7 +25,7 @@ LABELS = {
         "hello": "Dear colleague,", "bye": "Kind regards,",
     },
     "hy": {
-        "plan": "Դասի պլան", "audience": "Լսարան", "duration": "Տևողություն", "min": "րոպե", "source_file": "Սլայդներ",
+        "audience": "Լսարան", "duration": "Տևողություն", "min": "րոպե", "source_file": "Սլայդներ",
         "summary": "Համառոտ բովանդակություն", "concepts": "Հիմնական հասկացություններ",
         "prerequisites": "Անհրաժեշտ նախնական գիտելիքներ", "objectives": "Ուսումնական նպատակներ",
         "timeline": "Դասի ընթացքը", "teacher": "Դասախոս", "students": "Ուսանողներ", "exercises": "Վարժություններ",
@@ -240,7 +242,7 @@ def email_text(package: Package, sender: str) -> tuple[str, str]:
     return versions[0][1]["email_subject"], "\n\n----------\n\n".join(bodies)
 
 
-def preview(package: Package, sender: str) -> list[str]:
+def preview(package: Package) -> list[str]:
     """Telegram messages in HTML. The full text is in the attached files."""
     lang, content = package.versions()[0]
     w, request, e = LABELS[lang], package.request, escape
@@ -285,7 +287,7 @@ def join_blocks(blocks: list[str], limit: int = 3900) -> list[str]:
     for block in blocks:
         if messages[-1] and len(messages[-1]) + len(block) + 2 > limit:
             messages.append("")
-        messages[-1] += ("\n\n" if messages[-1] else "") + block[:limit]
+        messages[-1] += ("\n\n" if messages[-1] else "") + fit(block, limit)
     return messages
 
 
@@ -318,55 +320,83 @@ def plain_formulas(text: str) -> str:
     return re.sub(r"\$+|\\+", "", text.replace("\\\\", "\n")).strip()
 
 
-def notes_answer(reply) -> str:
-    """The answer with the places it comes from, linked where Telegram has links."""
-    places: dict[str, list[str]] = {}
+def local_time(date: str) -> str:
+    return datetime.fromisoformat(date).astimezone().strftime("%d.%m, %H:%M")
+
+
+def notes_answer(reply, language: str = "", chats: dict[int, str] | None = None) -> str:
+    """The answer with the places it comes from: chat, chapter and message.
+
+    A press on a message opens it in its chat. Small groups have no links, so there the time says where to look.
+    """
+    places: dict[tuple[int, str], list[str]] = {}
+    times: dict[tuple[int, str], str] = {}
     for found in reply.sources:
         name = ", ".join(x for x in (found.post.name, found.place) if x) or ("message" if found.section else found.post.title)
         name = f'<a href="{found.post.link}">{escape(name)}</a>' if found.post.link else escape(name)
-        name += " (I could not read it, please look)" if found.post.described else ""
-        listed = places.setdefault(found.section, [])
+        name += f" ({t(language, 'unreadable')})" if found.post.described else ""
+        place = found.post.chat_id, found.section
+        if not found.post.link:
+            times[place] = min(times.get(place, found.post.date), found.post.date)
+        listed = places.setdefault(place, [])
         if name not in listed:
             listed.append(name)
-    sources = "\n".join(f"• {escape(title)}: {', '.join(x)}" if title else f"• {', '.join(x)}" for title, x in places.items())
+    lines = []
+    for (chat, title), names in places.items():
+        where = " › ".join(escape(x.rstrip(" :.։")) for x in ((chats or {}).get(chat, ""), title) if x)
+        when = f" ({local_time(times[chat, title])})" if (chat, title) in times else ""
+        lines.append(f"• {where}{': ' if where else ''}{', '.join(names)}{when}")
+    sources = "\n".join(lines)
     if reply.text:
-        return f"{escape(plain_formulas(reply.text)[:3000])}\n\n<b>From the notes</b>\n{sources or '• the list of topics: /notes'}"
+        return fit(f"{escape(plain_formulas(reply.text)[:3000])}\n\n<b>{t(language, 'from_notes')}</b>\n{sources or '• ' + t(language, 'from_topics')}")
     if not sources:
-        return "I found nothing about this in your notes."
-    return f"Your notes do not answer this. The closest places are:\n{sources}"
+        return t(language, "nothing")
+    return fit(f"{t(language, 'closest')}\n{sources}")
 
 
-def chat_list(infos: list) -> str:
+def fit(text: str, limit: int = 4000) -> str:
+    """Cuts between lines, because Telegram refuses a long message and one with half a tag."""
+    return text if len(text) <= limit else text[: max(text.rfind("\n", 0, limit), 0)] + "\n…"
+
+
+def chat_list(infos: list, language: str = "") -> str:
     """What each chat contains. The buttons below switch them on and off."""
     if not infos:
-        return "We share no chats with notes yet. Add me to one, and I collect what is posted there."
-    words = {"picture": "picture", "file": "file", "text": "message"}
-    blocks = ["<b>Chats with your notes</b>\nPress a chat to switch it on or off for your questions."]
+        return t(language, "chats_none")
+    blocks = [t(language, "chats_head")]
     for info in infos:
-        counts = ", ".join(f"{n} {words[k]}{'' if n == 1 else 's'}" for k, n in sorted(info.kinds.items())) or "nothing yet"
-        lines = [f"{'⬜' if info.hidden else '✅'} <b>{escape(info.title)}</b>: {counts}" + (f", last on {info.last[:10]}" if info.last else "")]
-        lines += [f"    • {escape(t)}" for t in info.topics[:5]]
+        counts = [t(language, f"kind_{kind}", count=n) for kind, n in sorted(info.kinds.items())] or [t(language, "nothing_yet")]
+        counts += [t(language, "last_on", date=info.last[:10])] if info.last else []
+        lines = [f"{'⬜' if info.hidden else '✅'} <b>{escape(info.title)}</b>", f"    {', '.join(counts)}"]
+        lines += [f"    • {escape(name)}" for name in info.topics[:5]]
         if len(info.topics) > 5:
-            lines.append(f"    …and {len(info.topics) - 5} more topics")
+            lines.append("    " + t(language, "and_more", count=len(info.topics) - 5))
         blocks.append("\n".join(lines))
-    blocks.append("I keep collecting in switched-off chats, so nothing is missing when you switch one on again.")
-    return "\n\n".join(blocks)[:4000]
+    listed = fit("\n\n".join(blocks), 3700)
+    return f"{listed}\n\n{t(language, 'chats_foot')}"
 
 
-def notes_overview(topics: list, counts: dict[str, int], failures: list) -> str:
-    ready = counts.get("read", 0) + counts.get("done", 0)
-    lines = [f"<b>Course notes:</b> {ready} post{'' if ready == 1 else 's'} ready"]
-    if counts.get("new"):
-        lines.append(f"⏳ {counts['new']} waiting to be read")
-    if counts.get("picture"):
-        lines.append(f"🖼 {counts['picture']} pictures or scans saved, not readable yet")
-    if topics:
-        lines.append("\n<b>Topics</b>")
-        lines += [f"• {escape(t.name)} ({t.posts}){' 🆕' if t.is_new else ''}" for t in topics[:40]]
-        if len(topics) > 40:
-            lines.append(f"…and {len(topics) - 40} more")
+def notes_overview(infos: list, left: int, unreadable: int, model_is_on: bool, language: str = "") -> str:
+    """What the bot is doing now, and one short block for each chat. The titles open with a button."""
+    now = t(language, "notes_done") if not left else t(language, "notes_reading" if model_is_on else "notes_paused", count=left)
+    blocks = [f"{t(language, 'notes_head')}\n{now}" + (f"\n{t(language, 'notes_pictures', count=unreadable)}" if unreadable else "")]
+    for info in infos:
+        lines = [f"<b>{escape(info.title)}</b>" + (f" ({t(language, 'notes_off_for_you')})" if info.hidden else "")]
+        lines.append(t(language, "notes_count", notes=sum(info.kinds.values()), posts=info.posts))
+        if info.newest:
+            lines.append(t(language, "notes_last", date=local_time(info.newest)))
+        if info.failed:
+            lines.append(t(language, "notes_failed", count=info.failed))
+        blocks.append("\n".join(lines))
+    return fit("\n\n".join([*blocks, t(language, "notes_press")]))
+
+
+def chat_titles(title: str, topics: list, failed: int, failures: list, has_links: bool, language: str = "") -> str:
+    """The titles of one chat in the order of the course, each with the number of its posts."""
+    lines = [f"<b>{escape(title)}</b>", ""]
+    lines += [f"• {escape(x.name)} ({x.posts}){' 🆕' if x.is_new else ''}" for x in topics] or [t(language, "no_titles")]
     if failures:
-        lines.append("\n<b>Could not read</b>")
+        lines += ["", t(language, "notes_failed", count=failed)]
         lines += [f"• {escape(p.title)}: {escape(p.reason)}" for p in failures]
-    lines.append("\nWrite me a question to search them.")
-    return "\n".join(lines)
+    listed = fit("\n".join(lines), 3500)
+    return listed if has_links else f"{listed}\n\n<i>{t(language, 'links_hint')}</i>"

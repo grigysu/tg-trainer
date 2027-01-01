@@ -178,7 +178,8 @@ def outbox(tmp_path):
 
 
 async def test_guided_flow_from_upload_to_email(chat, slides, tmp_path):
-    assert "Send me your slides" in await chat.text("/start")
+    assert "Choose your language" in await chat.text("/start")
+    assert "Send me your slides" in await chat.press("lang:en")
     assert "3 slides (4 pages)" in await chat.upload(slides, "lecture.pdf")
     assert "How long" in await chat.text("/plan")
     assert "one number" in await chat.text("soon")
@@ -281,10 +282,12 @@ def public(chat):
 
 async def test_public_bot_serves_one_person_at_a_time(public, slides):
     first, second = public
-    assert "Send me your slides" in await second.text("/start")  # reading about the bot takes no seat
+    assert "Choose your language" in await second.text("/start")  # reading about the bot takes no seat
+    assert "Send me your slides" in await second.press("lang:en")
     assert "3 slides" in await first.upload(slides, "lecture.pdf")
-    for reply in (await second.upload(slides, "lecture.pdf"), await second.text("/plan"), await second.text("hello")):
+    for reply in (await second.upload(slides, "lecture.pdf"), await second.text("/plan"), await second.text("/research loops")):
         assert "Someone else is using me" in reply
+    assert "/plan" in await second.text("hello")  # a hint costs nothing
     assert "at the same time: 1" in await second.text("/help")
     assert "State:" in await second.text("/status")
     assert second.session.deck is None

@@ -1,7 +1,8 @@
-"""Telegram bot: turns lecture slides into a lesson package and emails it after approval.
+"""The Telegram bot. Run with `python bot.py`.
 
-Run with `python bot.py`. The bot only talks to the user and moves the session between
-states; the work itself is in agents/orchestrator.py.
+It turns lecture slides into a lesson package and emails it after approval, and it answers questions
+from the notes in shared chats. This file only talks to people, checks who may see what and moves a
+session between its states. The work is in agents/, and the quiz has its own file, quiz_chat.py.
 """
 
 from __future__ import annotations
@@ -10,13 +11,13 @@ import asyncio
 import hashlib
 import logging
 import time
+from contextlib import suppress
 from html import escape
-from pathlib import Path
 
 import httpx
 from telegram import BotCommand, ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.error import NetworkError, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
     TypeHandler, filters,
@@ -24,18 +25,23 @@ from telegram.ext import (
 from telegram.request import HTTPXRequest
 
 from agents import render
-from agents.librarian import Librarian
+from agents.librarian import Librarian, TryLater
 from agents.orchestrator import STEPS, Orchestrator
 from agents.question_line import MOST_PER_PERSON, QuestionLine, Ticket
 from agents.quiz import QuizMaker
 from agents.state import LANGUAGES, LessonRequest, Session, State
+from agents.texts import ASK_LANGUAGE, BUTTONS, t
+from agents.texts import LANGUAGES as CHOSEN  # Armenian, English, Russian
 from config import DATA_DIR, load_settings
 from llm_backend import LLMError, LocalLLM
-from quiz_chat import QuizChat, without_button
+from quiz_chat import QuizChat
+from telegram_ui import changes, say, stop_loading, take_press, without_button
 from tools import notes
 from tools.embeddings import Embedder
 from tools.email import EmailError, is_valid_address, send_email
 from tools.originals import send_originals
+from tools.people import People
+from tools.reports import Reports
 from tools.run_log import RunLog
 from tools.slides import SlideError, SlideIndex, parse_slides
 from tools.spelling import DICTIONARY, Spelling
@@ -49,43 +55,8 @@ MAX_FILE_MB = 20  # Telegram does not let bots download larger files
 MIN_MINUTES, MAX_MINUTES = 10, 240
 BUTTON_BYTES = 64  # Telegram allows no more data behind a button
 CHECK_AGAIN = 600  # seconds until a chat without the owner is checked again
-OPEN_COMMANDS = {"/start", "/help", "/status", "/notes", "/chats"}  # these work without a seat, like questions about notes
-
-START = """👋 I turn lecture slides into a ready lesson plan.
-
-I also answer questions from the notes in your chats: add me to a chat, then write me a question. /chats shows the chats. /quiz tests you on the notes.
-
-<b>How a lesson plan works</b>
-1. Send me your slides as PDF or PPTX.
-2. Send /plan and answer four short questions.
-3. Read the preview. I send the email only after you approve it.
-
-<b>Example</b>
-<code>/plan 45 | 3rd-year students | English | name@example.com</code>
-gives a 45-minute plan with objectives, timing, exercises with answers, and checked links.
-
-/help shows all commands."""
-
-HELP = f"""<b>Commands</b>
-/plan – make the lesson package, step by step
-/plan <code>minutes | audience | language | email</code> – the same in one line. Language: English, Armenian or both
-/research – find web resources for your slides
-/research <code>topic</code> – find web resources for any topic
-/status – files, current state, last steps and errors
-/send – send the approved package
-/send <code>email</code> – change the recipient, then approve again
-
-<b>Your notes</b>
-Add me to a chat with notes. Then write me a question here, no command needed.
-/chats – the chats we share, each can be switched on or off
-/notes – topics in your notes
-/quiz – a quiz about your notes: you choose the length, the chats and the topics
-
-<b>Limits</b>
-• PDF or PPTX, up to {MAX_FILE_MB} MB and 200 pages
-• I read text and tables, not pictures or scans
-• Lessons from {MIN_MINUTES} to {MAX_MINUTES} minutes
-• A small local model writes the text, so check facts and answers before class"""
+SEAT_COMMANDS = {"/plan", "/research", "/send"}
+FREE_BUTTONS = ("chat:", "src:", "notes:", "quiz:", "lang:", "report:")  # these need no seat
 
 QUESTIONS = {
     "minutes": f"How long is the lesson, in minutes? ({MIN_MINUTES} to {MAX_MINUTES})",
@@ -110,14 +81,13 @@ def get_session(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> Session:
     return sessions[chat_id]
 
 
-async def say(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, buttons=None) -> Message:
-    return await context.bot.send_message(
-        chat_id, text, parse_mode=ParseMode.HTML, reply_markup=buttons, disable_web_page_preview=True
-    )
-
-
 def keyboard(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton(text, callback_data=data) for text, data in row] for row in rows])
+
+
+def language_of(context: ContextTypes.DEFAULT_TYPE, person: int) -> str:
+    """The language this person chose at /start: hy, en, ru, or nothing yet."""
+    return context.bot_data["people"].language(person)
 
 
 def read_answer(name: str, text: str):
@@ -171,12 +141,15 @@ def leave_seat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
     context.bot_data.get("seats", {}).pop(chat_id, None)
 
 
-def is_about_notes(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, command: str) -> bool:
-    """Questions about notes take seconds, so they wait in line instead of needing a seat."""
+def needs_seat(update: Update, context: ContextTypes.DEFAULT_TYPE, command: str) -> bool:
+    """Lesson plans take minutes. Questions about notes take seconds, so they wait in line instead."""
     if update.callback_query:
-        return (update.callback_query.data or "").startswith(("chat:", "src:", "quiz:"))
-    asks_for_detail = get_session(context, update.effective_chat.id).waiting_for  # the text is an answer for /plan
-    return command in {"/ask", "/quiz"} or bool(text and not command and not asks_for_detail and context.bot_data.get("librarian"))
+        return not (update.callback_query.data or "").startswith(FREE_BUTTONS)
+    if command or not update.message:
+        return command in SEAT_COMMANDS
+    is_report = update.effective_chat.id in context.bot_data["reports"].waiting
+    is_detail = bool(update.message.text and get_session(context, update.effective_chat.id).waiting_for)  # an answer for /plan
+    return is_detail and not is_report or update.message.document is not None
 
 
 async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -190,9 +163,12 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.my_chat_member:
             await bot_was_moved(update, context)
         elif chat.id in watched_chats(context) or (context.bot_data.get("librarian") and await watch_if_shared(context, chat)):
+            store = context.bot_data["librarian"].store
             if message and message.migrate_to_chat_id:
-                context.bot_data["librarian"].store.move_chat(chat.id, message.migrate_to_chat_id, chat.title or "")
+                store.move_chat(chat.id, message.migrate_to_chat_id, chat.title or "")
             else:
+                if chat.title and store.title(chat.id) != chat.title:  # it has a new name, or comes from NOTES_CHAT_IDS
+                    store.watch(chat.id, chat.title)
                 collect_note(message, context)
     if chat is None or chat.type != ChatType.PRIVATE:
         raise ApplicationHandlerStop  # one chat must be one person
@@ -200,15 +176,15 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message and user:
             await update.message.reply_text(
                 f"This bot is private. Your Telegram ID is {user.id}. "
-                "The owner can add it to ALLOWED_TELEGRAM_IDS in the .env file and restart the bot."
+                "To get access, it has to be added to ALLOWED_TELEGRAM_IDS in the .env file."
             )
         raise ApplicationHandlerStop
 
     text = (update.message.text or "") if update.message else ""
     command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
-    if command in OPEN_COMMANDS or not (update.message or update.callback_query) or is_about_notes(update, context, text, command):
-        return
-    if not take_seat(context, chat.id):
+    if command:
+        context.bot_data["reports"].waiting.pop(chat.id, None)  # the person does something else, so the next text is no report
+    if needs_seat(update, context, command) and not take_seat(context, chat.id):
         who = "Someone else is" if settings.max_users == 1 else f"{settings.max_users} other people are"
         busy = f"{who} using me now. Please try again in about {settings.seat_minutes:g} minutes."
         if update.callback_query:
@@ -229,9 +205,7 @@ def watched_chats(context: ContextTypes.DEFAULT_TYPE) -> set[int]:
 async def is_member(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
     try:
         member = await context.bot.get_chat_member(chat_id, user_id)
-    except TelegramError as exc:
-        if is_connection_problem(exc):
-            raise  # nobody knows yet, so do not say that there are no notes
+    except (BadRequest, Forbidden):  # after any other error nobody knows, so do not say that there are no notes
         return False  # the bot is not in this chat any more, or may not see its members
     return member.status not in {ChatMember.LEFT, ChatMember.BANNED} and getattr(member, "is_member", True)
 
@@ -271,35 +245,32 @@ async def watch_if_shared(context: ContextTypes.DEFAULT_TYPE, chat, added_by: in
             logger.info("Chat %s is not collected: no owner is in it", chat.id)
             return False
     context.bot_data["librarian"].store.watch(chat.id, chat.title or "")
-    name = escape(chat.title or "a group")
     for person in tell:
-        who = f"I now collect notes from <b>{name}</b>" if person == added_by else f"I was added to <b>{name}</b>, where you are too, and collect its notes"
-        try:
-            await say(
-                context, person, f"✅ {who}. I see only new messages.\n\nEveryone in that chat can ask me about it here, as long as they are in it. "
-                "/chats switches chats on and off for you.",
-            )
-        except TelegramError:
-            pass  # this person has not opened a private chat with the bot
+        language = language_of(context, person)
+        news = t(language, "collect_added" if person == added_by else "collect_shared", name=escape(chat.title or "?"))
+        with suppress(TelegramError):  # this person may not have opened a private chat with the bot
+            await say(context, person, f"{news} {t(language, 'collect_rules')}")
     return True
 
 
 def collect_note(message: Message | None, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Saves one post for the notes agent. Reading it happens later, next to the bot."""
     librarian: Librarian | None = context.bot_data.get("librarian")
-    if message is None or librarian is None or (message.from_user and message.from_user.is_bot):
+    if message is None or librarian is None:
+        return
+    if message.from_user and message.from_user.is_bot and not message.sender_chat:  # anonymous admins look like a bot, too
         return
     caption = (message.text or message.caption or "").strip()
     file = message.photo[-1] if message.photo else message.document
     name = (message.document.file_name or "file") if message.document else ""
-    post = notes.sort_post(caption, name, bool(message.photo))
+    too_big = file is not None and (file.file_size or 0) > MAX_FILE_MB * 1024 * 1024
+    problem = f"Larger than {MAX_FILE_MB} MB, Telegram does not give it to bots" if too_big else ""
+    post = notes.sort_post(caption, name, bool(message.photo), problem)
     if post is None:
         return  # chatter, stickers, voice messages
     post |= {"chat_id": message.chat_id, "message_id": message.message_id, "date": message.date.isoformat(), "caption": caption}
     if file:
         post |= {"name": name, "file_id": file.file_id, "file_key": file.file_unique_id}
-        if (file.file_size or 0) > MAX_FILE_MB * 1024 * 1024 and "status" not in post:
-            post |= {"status": "failed", "reason": f"Larger than {MAX_FILE_MB} MB, Telegram does not give it to bots"}
     answered = message.reply_to_message
     if message.is_topic_message:  # a group with forum topics
         created = answered.forum_topic_created if answered else None
@@ -318,33 +289,60 @@ async def shared_chats(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> list
 async def chats_for_answers(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[set[int], str]:
     """The chats this person uses for answers, or a text that says why there are none."""
     if context.bot_data.get("librarian") is None:
-        return set(), "This bot does not collect notes."
+        return set(), t(language_of(context, user_id), "notes_off")
     shared = await shared_chats(context, user_id)
     if not shared:
-        return set(), "I have no notes for you. Add me to a chat with notes, and I collect what is posted there.\n\nFor a lesson plan, send me slides."
+        return set(), t(language_of(context, user_id), "no_chats")
     used = set(shared) - context.bot_data["librarian"].store.hidden(user_id)
-    return used, "" if used else "All your chats are switched off. /chats switches them on again."
+    return used, "" if used else t(language_of(context, user_id), "all_off")
+
+
+async def notes_list(context: ContextTypes.DEFAULT_TYPE, person: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    """/notes: what the bot is doing and what it has from each chat. A button opens the titles of a chat."""
+    language, librarian = language_of(context, person), context.bot_data.get("librarian")
+    if librarian is None:
+        return t(language, "notes_off"), None
+    chats = await shared_chats(context, person)
+    if not chats:
+        return t(language, "no_chats"), None
+    counts, llm = librarian.store.counts(set(chats)), context.bot_data["llm"]
+    is_on = await llm.is_ready()
+    unreadable = counts.get("picture", 0) if is_on and not await llm.can_see() else 0
+    left = sum(counts.get(status, 0) for status in ("new", "read", "picture", "unclear")) - unreadable
+    infos = [librarian.store.chat_info(chat_id, person) for chat_id in chats]
+    return render.notes_overview(infos, left, unreadable, is_on, language), keyboard(*[[(f"▸ {i.title}"[:60], f"notes:{i.chat_id}")] for i in infos])
 
 
 async def show_notes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chats, problem = await chats_for_answers(context, update.effective_user.id)
-    if chats:
-        store = context.bot_data["librarian"].store
-        problem = render.notes_overview(store.topics(chats), store.counts(chats), store.failures(chats))
-    await say(context, update.effective_chat.id, problem)
+    await say(context, update.effective_chat.id, *await notes_list(context, update.effective_user.id))
+
+
+async def press_notes_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Opens the titles of one chat in the same message, or goes back to the overview."""
+    query, person = update.callback_query, update.effective_user.id
+    chat_id = query.data.partition(":")[2]
+    await stop_loading(query)
+    if chat_id and context.bot_data.get("librarian") and int(chat_id) in await shared_chats(context, person):
+        store, language, one = context.bot_data["librarian"].store, language_of(context, person), {int(chat_id)}
+        text = render.chat_titles(store.title(int(chat_id)) or chat_id, store.topics(one, in_order=True), store.counts(one).get("failed", 0), store.failures(one), chat_id.startswith("-100"), language)
+        buttons = keyboard([(t(language, "back"), "notes:")])
+    else:
+        text, buttons = await notes_list(context, person)
+    await changes(query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=buttons))
 
 
 async def chat_list(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
-    librarian: Librarian | None = context.bot_data.get("librarian")
-    shared = await shared_chats(context, user_id) if librarian else []
-    infos = [librarian.store.chat_info(chat_id, user_id) for chat_id in shared]
+    store = context.bot_data["librarian"].store
+    infos = [store.chat_info(chat_id, user_id) for chat_id in await shared_chats(context, user_id)]
     rows = [[(f"{'⬜' if i.hidden else '✅'} {i.title}"[:60], f"chat:{i.chat_id}")] for i in infos]
-    return render.chat_list(infos), keyboard(*rows) if rows else None
+    return render.chat_list(infos, language_of(context, user_id)), keyboard(*rows) if rows else None
 
 
 async def show_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text, buttons = await chat_list(context, update.effective_user.id)
-    await say(context, update.effective_chat.id, text, buttons)
+    person, text, buttons = update.effective_user.id, "", None
+    if context.bot_data.get("librarian"):
+        text, buttons = await chat_list(context, person)
+    await say(context, update.effective_chat.id, text or t(language_of(context, person), "notes_off"), buttons)
 
 
 async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -352,7 +350,7 @@ async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if question:
         await answer_from_notes(update, context, question)
     else:
-        await say(context, update.effective_chat.id, "Write your question, for example: <code>/ask what is fine-tuning?</code>")
+        await say(context, update.effective_chat.id, t(language_of(context, update.effective_user.id), "ask_example"))
 
 
 async def answer_from_notes(update: Update, context: ContextTypes.DEFAULT_TYPE, question: str) -> None:
@@ -365,43 +363,52 @@ async def answer_from_notes(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     line: QuestionLine = context.bot_data["line"]
     ticket = line.join(session.chat_id)
     if ticket is None:
-        await say(context, session.chat_id, f"You already have {MOST_PER_PERSON} questions in line. Please wait for an answer first.")
+        await say(context, session.chat_id, t(language_of(context, session.chat_id), "too_many", most=MOST_PER_PERSON))
         return
-    context.application.create_task(answer_in_turn(context, session, line, ticket, question[:500], chats))
+    context.application.create_task(answer_in_turn(context, session, line, ticket, question[:500], chats), update=update)
 
 
 async def answer_in_turn(
     context: ContextTypes.DEFAULT_TYPE, session: Session, line: QuestionLine, ticket: Ticket, question: str, chats: set[int]
 ) -> None:
-    text, buttons = "❌ Something went wrong. Please ask again.", None
+    language = language_of(context, session.chat_id)
+    text, buttons = t(language, "ask_failed"), None
     try:
-        ticket.note = await say(context, session.chat_id, line_text(line.place(ticket)))
+        ticket.note = await say(context, session.chat_id, line_text(line.place(ticket), language))
         waited = not ticket.turn.done()
         await ticket.turn
         if waited:
-            await ticket.note.edit_text(line_text(0))
-        reply = await context.bot_data["librarian"].answer(question, chats)
+            with suppress(TelegramError):
+                await ticket.note.edit_text(line_text(0, language))
+        reply = await context.bot_data["librarian"].answer(question, chats, CHOSEN.get(language, ""))
         session.log.add("Notes", "done", f"{len(reply.sources)} sources" if reply.text else "no answer in the notes")
-        text = render.notes_answer(reply)
-        if reply.sources:
-            buttons = keyboard([("📎 Show the originals", originals_data(reply.sources))])
+        store = context.bot_data["librarian"].store
+        text = render.notes_answer(reply, language, {chat: store.title(chat) for chat in chats})
+        shown = {"kind": "answer", "question": question, "answer": reply.text or "(the notes do not answer this)", "chosen language": language, **reply.trace}
+        rows = [[(t(language, "originals"), originals_data(reply.sources))]] if reply.sources else []
+        buttons = keyboard(*rows, [(t(language, "report"), f"report:{context.bot_data['reports'].remember(session.chat_id, shown)}")])
     except LLMError as exc:
         session.log.add("Notes", "error", str(exc))
-        text = f"❌ {escape(str(exc))}"
+        text = t(language, "model_problem")
+    except Exception:
+        logger.exception("A question was not answered")
     finally:
         if ticket in line.waiting:  # it failed before its turn
             line.waiting.remove(ticket)
         else:
             line.done()
-        if ticket.note:
-            await ticket.note.edit_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=buttons)
-        for other in list(line.waiting):
-            if other.note:
-                await other.note.edit_text(line_text(line.place(other)))
+        try:
+            if ticket.note:
+                await ticket.note.edit_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=buttons)
+        finally:
+            for other in list(line.waiting):
+                if other.note:
+                    with suppress(TelegramError):
+                        await other.note.edit_text(line_text(line.place(other), language_of(context, other.chat_id)))
 
 
-def line_text(place: int) -> str:
-    return f"⏳ I am answering other questions. Yours is number {place} in line." if place else "📚 Looking in the notes…"
+def line_text(place: int, language: str = "") -> str:
+    return t(language, "in_line", place=place) if place else t(language, "looking")
 
 
 def originals_data(sources: list[notes.Found]) -> str:
@@ -417,45 +424,124 @@ def originals_data(sources: list[notes.Found]) -> str:
 
 async def press_notes_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Switches a chat on or off, or shows the originals an answer comes from."""
-    query = update.callback_query
-    user_id, (action, value) = update.effective_user.id, query.data.split(":")
+    query, person = update.callback_query, update.effective_user.id
+    action, value = query.data.split(":")
     librarian: Librarian | None = context.bot_data.get("librarian")
-    try:
-        await query.answer()  # only stops the loading sign on the button
-    except TelegramError as exc:
-        logger.info("Button not confirmed: %s", exc)
+    await stop_loading(query)
     if librarian is None:
         return
+    allowed = set(await shared_chats(context, person))  # checked every time: the person may have left the chat
     if action == "chat":
-        if int(value) in await shared_chats(context, user_id):
-            librarian.store.switch(user_id, int(value))
-        text, buttons = await chat_list(context, user_id)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=buttons)
+        if int(value) in allowed:
+            librarian.store.switch(person, int(value))
+        text, buttons = await chat_list(context, person)
+        await changes(query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=buttons))
         return
-    allowed = set(await shared_chats(context, user_id))  # checked again: the person may have left the chat
     places = [(librarian.store.post(int(number)), int(page or 0)) for number, _, page in (x.partition(".") for x in value.split(","))]
     places = [(post, page) for post, page in places if post and post.chat_id in allowed]
     if not places:
-        await say(context, update.effective_chat.id, "I can't show these posts. They were changed, or you are not in that chat any more.")
+        await say(context, update.effective_chat.id, t(language_of(context, person), "no_originals"))
         return
-    await query.edit_message_reply_markup(without_button(query, query.data))  # one press is enough
+    if not await changes(query.edit_message_reply_markup(without_button(query))):
+        return  # a double tap
     try:
-        await send_originals(context.bot, update.effective_chat.id, places, librarian.store)
+        await send_originals(context.bot, update.effective_chat.id, places, librarian.store, t(language_of(context, person), "sources"))
     except TelegramError:
-        await query.edit_message_reply_markup(getattr(query.message, "reply_markup", None))  # so it can be pressed again
+        with suppress(TelegramError):
+            await query.edit_message_reply_markup(getattr(query.message, "reply_markup", None))  # so it can be pressed again
         raise
 
 
-# ---------------------------------------------------------- lesson package
+# ---------------------------------------------------------------- reports
+
+
+async def report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/report is about the last answer or quiz question. The text can follow at once or in the next message."""
+    person, reports = update.effective_user.id, context.bot_data["reports"]
+    reports.waiting[person] = reports.latest(person)
+    if context.args:
+        await finish_report(context, person, " ".join(context.args))
+    else:
+        await ask_for_report(context, person)
+
+
+async def ask_for_report(context: ContextTypes.DEFAULT_TYPE, person: int) -> None:
+    language, about = language_of(context, person), context.bot_data["reports"].waiting[person]
+    buttons = [(t(language, "cancel"), "report:cancel")]
+    if about:
+        buttons.insert(0, (t(language, "report_plain"), "report:plain"))
+    await say(context, person, t(language, "report_ask" if about else "report_ask_general"), keyboard(buttons))
+
+
+async def press_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, person, reports = update.callback_query, update.effective_user.id, context.bot_data["reports"]
+    language, key = language_of(context, person), query.data.partition(":")[2]
+    if key not in {"plain", "cancel"}:
+        await stop_loading(query)
+        if reports.knows(person, key):
+            reports.waiting[person] = key
+            await ask_for_report(context, person)
+        else:
+            await say(context, person, t(language, "report_gone"))
+        return
+    if not await take_press(query) or person not in reports.waiting:
+        return
+    if key == "plain":
+        await finish_report(context, person, "")
+    else:
+        del reports.waiting[person]
+        await say(context, person, t(language, "report_cancelled"))
+
+
+async def finish_report(context: ContextTypes.DEFAULT_TYPE, person: int, comment: str) -> None:
+    session = get_session(context, person)
+    saved = context.bot_data["reports"].save(person, comment[:2000], session.log.events[-12:], session.package.content if session.package else None)
+    logger.info("Report %s is saved", saved["number"])
+    await say(context, person, t(language_of(context, person), "report_thanks", number=saved["number"]))
+
+
+# ------------------------------------------------------- start and language
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await say(context, update.effective_chat.id, START)
+    """The first time it asks for the language, and the button brings the introduction."""
+    language = language_of(context, update.effective_user.id)
+    if language:
+        await introduce(context, update.effective_chat.id, language)
+    else:
+        await ask_language(update, context)
+
+
+async def introduce(context: ContextTypes.DEFAULT_TYPE, chat_id: int, language: str) -> None:
+    await say(context, chat_id, f"{t(language, 'start')}\n\n{t(language, 'language')}")
+
+
+async def ask_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await say(context, update.effective_chat.id, ASK_LANGUAGE, keyboard([(name, f"lang:{key}") for name, key in BUTTONS]))
+
+
+async def press_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, person = update.callback_query, update.effective_user.id
+    language = query.data.split(":")[1]
+    if language not in CHOSEN or not await take_press(query):
+        return
+    first_time = not language_of(context, person)
+    context.bot_data["people"].choose(person, language)
+    if first_time:
+        await introduce(context, update.effective_chat.id, language)
+    else:
+        await say(context, update.effective_chat.id, t(language, "language"))
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    people = context.bot_data["settings"].max_users
-    await say(context, update.effective_chat.id, f"{HELP}\n• People I can help at the same time: {people}")
+    text = t(
+        language_of(context, update.effective_user.id), "help", megabytes=MAX_FILE_MB, shortest=MIN_MINUTES, longest=MAX_MINUTES,
+        people=context.bot_data["settings"].max_users,
+    )
+    await say(context, update.effective_chat.id, text)
+
+
+# ---------------------------------------------------------- lesson package
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -498,7 +584,10 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / hashlib.sha256(content).hexdigest()[:16]  # never use the sender's file name on disk
         path.write_bytes(content)
-        deck = parse_slides(path, name)
+        try:
+            deck = parse_slides(path, name)
+        finally:
+            path.unlink()
     except SlideError as exc:
         session.log.add("Upload", "error", f"{name}: {exc}")
         kept = f"\n\nI still have your earlier file, {escape(session.deck.name)}." if session.deck else ""
@@ -509,10 +598,10 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     session.deck, session.index = deck, SlideIndex(deck)
     session.package, session.waiting_for, session.request = None, None, LessonRequest()
     session.log.add("Upload", "done", f"{name}: {len(deck.slides)} slides from {deck.page_count} pages")
-    notes = "".join(f"\n⚠️ {escape(x)}" for x in deck.warnings)
+    warnings = "".join(f"\n⚠️ {escape(x)}" for x in deck.warnings)
     pages = f" ({deck.page_count} pages)" if deck.page_count != len(deck.slides) else ""
     await say(
-        context, session.chat_id, f"✅ {escape(name)}: {len(deck.slides)} slides{pages}.{notes}\n\nNext: /plan or /research"
+        context, session.chat_id, f"✅ {escape(name)}: {len(deck.slides)} slides{pages}.{warnings}\n\nNext: /plan or /research"
     )
 
 
@@ -551,6 +640,8 @@ async def ask_next(context: ContextTypes.DEFAULT_TYPE, session: Session) -> None
         await begin_work(context, session)
         return
     choices = CHOICES.get(name)
+    if name == "language":  # the chosen language comes first
+        choices = sorted(choices, key=lambda choice: choice[1] != language_of(context, session.chat_id))
     buttons = keyboard([(text, f"answer:{name}:{value}") for text, value in choices]) if choices else None
     await say(context, session.chat_id, QUESTIONS[name], buttons)
 
@@ -575,6 +666,7 @@ async def research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     note = await say(context, session.chat_id, "🔎 Searching and opening the pages…")
 
     async def work() -> None:
+        text = "❌ Something went wrong. Please try again."
         try:
             audience = session.request.audience or "university students"
             links = await context.bot_data["agent"].research(title, concepts, audience, session.log)
@@ -583,9 +675,11 @@ async def research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except (SearchError, LLMError) as exc:
             session.log.add("Web research", "error", str(exc))
             text = f"❌ {escape(str(exc))}"
+        except Exception:
+            logger.exception("The web research failed")
         await note.edit_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
-    context.application.create_task(work())
+    context.application.create_task(work(), update=update)
 
 
 async def send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -612,7 +706,9 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     session = get_session(context, update.effective_chat.id)
     name, text = session.waiting_for, update.message.text
     reply_to = update.message.reply_to_message.message_id if update.message.reply_to_message else 0
-    if name == "change":
+    if session.chat_id in context.bot_data["reports"].waiting:
+        await finish_report(context, session.chat_id, text)
+    elif name == "change":
         session.waiting_for = None
         await begin_work(context, session, wish=text[:1000])
     elif name == "recipient":
@@ -620,7 +716,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     elif name:
         await take_answer(context, session, name, text)
     elif context.bot_data["quiz"] and context.bot_data["quiz"].takes(session.chat_id, reply_to):
-        await context.bot_data["quiz"].receive_text(context, session.chat_id, text, reply_to)
+        await context.bot_data["quiz"].receive_text(update, context, text, reply_to)
     elif context.bot_data.get("librarian"):
         await answer_from_notes(update, context, text)
     else:
@@ -634,6 +730,11 @@ async def take_answer(context: ContextTypes.DEFAULT_TYPE, session: Session, name
         await say(context, session.chat_id, escape(str(exc)))
         return
     await ask_next(context, session)
+
+
+async def not_understood(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A photo, a voice message or an unknown command."""
+    await say(context, update.effective_chat.id, t(language_of(context, update.effective_user.id), "not_understood"))
 
 
 async def set_recipient(context: ContextTypes.DEFAULT_TYPE, session: Session, text: str) -> None:
@@ -653,9 +754,8 @@ async def press_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     query = update.callback_query
     session = get_session(context, update.effective_chat.id)
     action, *rest = query.data.split(":")
-    await query.answer()
-    await query.edit_message_reply_markup(None)  # each button works once
-
+    if not await take_press(query):
+        return
     if action == "answer":
         name, value = rest
         if session.state is State.ASKING and session.waiting_for == name:
@@ -674,8 +774,12 @@ async def press_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         session.move(State.READY)
         leave_seat(context, session.chat_id)
         await say(context, session.chat_id, "Discarded. Nothing was sent. Your slides are still here: /plan")
-    elif action == "send" and session.state is State.APPROVED:
+    elif session.state is State.APPROVED:
         await deliver(context, session)
+    elif session.state is State.SENT:
+        await say(context, session.chat_id, "This package is already sent. To send it again, use /send.")
+    else:
+        await say(context, session.chat_id, "Please approve the preview first.")
 
 
 async def approve(context: ContextTypes.DEFAULT_TYPE, session: Session) -> None:
@@ -684,6 +788,7 @@ async def approve(context: ContextTypes.DEFAULT_TYPE, session: Session) -> None:
         session.waiting_for = "recipient"
         await say(context, session.chat_id, "There is no email address yet. Which address should get the package?")
         return
+    session.waiting_for = None  # nothing else is asked any more, like the wish after "Change the plan"
     if session.state is not State.PREVIEW:
         session.move(State.PREVIEW)
     session.move(State.APPROVED)
@@ -714,7 +819,16 @@ async def begin_work(context: ContextTypes.DEFAULT_TYPE, session: Session, wish:
 async def work_and_keep_seat(context: ContextTypes.DEFAULT_TYPE, session: Session, wish: str, before: State) -> None:
     try:
         await run_agent(context, session, wish, before)
+    except Exception as exc:
+        logger.exception("The package was not shown")
+        with suppress(TelegramError):
+            if session.state is State.PREVIEW:
+                await say(context, session.chat_id, "❌ Telegram did not take the whole preview, but the package is ready. /send shows the email again.")
+            else:
+                await tell_error(context, session.chat_id, exc)
     finally:
+        if session.state is State.RUNNING:
+            session.move(State.READY)
         take_seat(context, session.chat_id)  # the quiet minutes start when the result arrives
 
 
@@ -728,14 +842,15 @@ async def run_agent(context: ContextTypes.DEFAULT_TYPE, session: Session, wish: 
     def progress_text() -> str:
         return "<b>Working on it</b>\n" + "\n".join(f"{marks.get(s, '▫️')} {s}" for s in steps)
 
-    board = await say(context, session.chat_id, progress_text())
+    board = None
+    with suppress(TelegramError):  # a missed progress message must not stop the work
+        board = await say(context, session.chat_id, progress_text())
 
     async def progress(step: str, event: str) -> None:
         marks[step] = {"start": "⏳", "done": "✅", "warning": "⚠️"}[event]
-        try:
-            await board.edit_text(progress_text(), parse_mode=ParseMode.HTML)
-        except TelegramError:
-            pass  # a missed progress update must not stop the work
+        if board:
+            with suppress(TelegramError):
+                await board.edit_text(progress_text(), parse_mode=ParseMode.HTML)
 
     try:
         package = await (agent.change(session, wish, progress) if wish else agent.build(session, progress))
@@ -759,7 +874,7 @@ async def run_agent(context: ContextTypes.DEFAULT_TYPE, session: Session, wish: 
     session.move(State.PREVIEW)
     total = round(sum(seconds for _, seconds in package.timings))
     session.log.add("Package", "done", f"ready after {total} s")
-    for text in render.preview(package, context.bot_data["settings"].sender_name):
+    for text in render.preview(package):
         await say(context, session.chat_id, text)
     name, content, _ = files[0]
     await context.bot.send_document(session.chat_id, content, filename=name, caption="The full package")
@@ -801,20 +916,21 @@ async def deliver(context: ContextTypes.DEFAULT_TYPE, session: Session) -> None:
 
 
 def is_connection_problem(error: BaseException | None) -> bool:
-    return isinstance(error, TimedOut) or type(error) is NetworkError  # its other subclass is a refused request
+    return isinstance(error, (TimedOut, RetryAfter)) or type(error) is NetworkError  # its other subclass is a refused request
+
+
+async def tell_error(context: ContextTypes.DEFAULT_TYPE, chat_id: int, error: BaseException | None) -> None:
+    is_slow = is_connection_problem(error)
+    detail = "Telegram did not answer in time" if is_slow else f"Unexpected error: {type(error).__name__}"
+    get_session(context, chat_id).log.add("Bot", "error", detail)
+    await say(context, chat_id, t(language_of(context, chat_id), "telegram_slow" if is_slow else "went_wrong"))
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Unexpected error", exc_info=context.error)
     private = isinstance(update, Update) and update.effective_chat and update.effective_chat.type == ChatType.PRIVATE
-    if private:  # never write into the notes channel
-        session = get_session(context, update.effective_chat.id)
-        if is_connection_problem(context.error):
-            session.log.add("Bot", "error", "Telegram did not answer in time")
-            await say(context, session.chat_id, "❌ Telegram did not answer in time. Please try that again.")
-            return
-        session.log.add("Bot", "error", f"Unexpected error: {type(context.error).__name__}")
-        await say(context, session.chat_id, "❌ Something went wrong. /status shows where we are.")
+    if private:  # never write into a chat with notes
+        await tell_error(context, update.effective_chat.id, context.error)
 
 
 # ------------------------------------------------------------------ start-up
@@ -829,9 +945,11 @@ async def after_start(app: Application) -> None:
             BotCommand("status", "Files, state and errors"),
             BotCommand("send", "Email the approved package"),
             BotCommand("ask", "Ask your notes"),
-            BotCommand("notes", "Topics in your notes"),
+            BotCommand("notes", "What I collected, and what I am doing now"),
             BotCommand("quiz", "A quiz about your notes"),
             BotCommand("chats", "Your chats with notes, on or off"),
+            BotCommand("report", "Say what was wrong"),
+            BotCommand("language", "Հայերեն, English, Русский"),
             BotCommand("help", "Commands and limits"),
         ]
     )
@@ -869,27 +987,41 @@ def build_app(settings, llm=None, connection=None) -> Application:
     builder = Application.builder().token(settings.telegram_token).request(connection or telegram_connection())
     app = builder.post_init(after_start).post_shutdown(after_stop).build()
     llm = llm or LocalLLM(settings)
-    app.bot_data.update(settings=settings, llm=llm, agent=Orchestrator(llm), librarian=None, quiz=None, line=QuestionLine(settings.llm_parallel))
+    app.bot_data.update(
+        settings=settings, llm=llm, agent=Orchestrator(llm), librarian=None, quiz=None, line=QuestionLine(settings.llm_parallel), people=People(DATA_DIR / "people.json"),
+        reports=Reports(DATA_DIR / "reports"),
+    )
     if settings.notes_from_everyone or settings.notes_owners or settings.notes_chats:
 
         async def download(file_id: str) -> bytes:
-            return bytes(await (await app.bot.get_file(file_id)).download_as_bytearray())
+            try:
+                return bytes(await (await app.bot.get_file(file_id)).download_as_bytearray())
+            except TelegramError as exc:
+                if is_connection_problem(exc):
+                    raise TryLater("Telegram did not send a file in time") from exc
+                raise
 
         embedder = None
         if settings.embed_base_url:
             embedder = Embedder(settings.embed_base_url, settings.embed_model, settings.embed_query_prefix, settings.embed_passage_prefix)
         app.bot_data["librarian"] = Librarian(llm, notes.NoteStore(DATA_DIR / "notes"), download, embedder)
-        app.bot_data["quiz"] = QuizChat(QuizMaker(app.bot_data["librarian"], Spelling() if DICTIONARY.exists() else None), shared_chats, stop_asking)
+        app.bot_data["quiz"] = QuizChat(QuizMaker(app.bot_data["librarian"], Spelling() if DICTIONARY.exists() else None), shared_chats, stop_asking, app.bot_data["people"].language, app.bot_data["reports"].remember)
         app.bot_data["quiz"].register(app)
+    else:
+        app.add_handler(CommandHandler("quiz", show_notes, filters=filters.UpdateType.MESSAGE))  # says that there are no notes
     app.add_handler(TypeHandler(Update, guard), group=-1)
     for name, handler in {
-        "start": start, "help": help_command, "plan": plan, "research": research, "status": status, "send": send,
-        "ask": ask, "notes": show_notes, "chats": show_chats,
+        "start": start, "language": ask_language, "help": help_command, "plan": plan, "research": research, "status": status, "send": send,
+        "ask": ask, "notes": show_notes, "chats": show_chats, "report": report,
     }.items():
         app.add_handler(CommandHandler(name, handler, filters=filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.Document.ALL, receive_file))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, receive_text))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & ~filters.StatusUpdate.ALL, not_understood))
     app.add_handler(CallbackQueryHandler(press_notes_button, pattern="^(chat|src):"))
+    app.add_handler(CallbackQueryHandler(press_notes_list, pattern="^notes:"))
+    app.add_handler(CallbackQueryHandler(press_report, pattern="^report:"))
+    app.add_handler(CallbackQueryHandler(press_language, pattern="^lang:"))
     app.add_handler(CallbackQueryHandler(press_button))
     app.add_error_handler(on_error)
     return app

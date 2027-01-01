@@ -1,4 +1,4 @@
-"""Tool 5: a lasting store of course notes, filled from a Telegram channel.
+"""Tool 5: a lasting store of course notes, filled from Telegram groups and channels.
 
 Everything is in one SQLite file, data/notes/notes.db, so the notes survive a restart.
 A post goes through these states:
@@ -22,7 +22,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import shorten
@@ -87,7 +87,7 @@ class Post:
 
     @property
     def link(self) -> str:
-        """A link that opens the post for members of the channel.
+        """A link that opens the post for members of the chat.
 
         Small groups have no links. Neither have messages from before a group became a supergroup;
         Telegram Desktop exports those with negative numbers.
@@ -109,7 +109,7 @@ class Post:
 
 @dataclass
 class Section:
-    """A title with the posts below it, or posts without a title that were sent together."""
+    """A chapter: a title with the posts below it, or the posts before the first title."""
 
     title: str
     posts: list[Post]
@@ -143,6 +143,9 @@ class ChatInfo:
     topics: list[str]
     last: str  # date of the newest note
     hidden: bool
+    posts: int = 0  # everything that was collected, also small talk and what is not read yet
+    newest: str = ""  # date of the newest of them
+    failed: int = 0  # could not be read
 
 
 @dataclass
@@ -192,15 +195,20 @@ class NoteStore:
             if not gone:
                 self._db.execute("INSERT INTO hidden VALUES (?,?)", (user_id, chat_id))
 
+    def title(self, chat_id: int) -> str:
+        row = self._db.execute("SELECT title FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return row[0] if row else ""
+
     def chat_info(self, chat_id: int, user_id: int) -> ChatInfo:
-        name = self._db.execute("SELECT title FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
         rows = self._db.execute(
             "SELECT kind, COUNT(*), MAX(date) FROM posts WHERE chat_id = ? AND status IN ('read', 'done') GROUP BY kind", (chat_id,)
         ).fetchall()
         topics = [t.name for t in self.topics({chat_id})]
         last = max((date for _, _, date in rows), default="")
+        posts, newest = self._db.execute("SELECT COUNT(*), MAX(date) FROM posts WHERE chat_id = ?", (chat_id,)).fetchone()
         return ChatInfo(
-            chat_id, name[0] if name else str(chat_id), {k: n for k, n, _ in rows}, topics, last, chat_id in self.hidden(user_id)
+            chat_id, self.title(chat_id) or str(chat_id), {k: n for k, n, _ in rows}, topics, last, chat_id in self.hidden(user_id),
+            posts, newest or "", self.counts({chat_id}).get("failed", 0),
         )
 
     def move_chat(self, old: int, new: int, title: str) -> None:
@@ -225,7 +233,12 @@ class NoteStore:
         file_id: str = "", file_key: str = "", path: str = "", sha: str = "", status: str = "new", reason: str = "",
         reply_to: int = 0, thread: str = "",
     ) -> bool:
-        """Save a post. An edited post is read again; an unchanged one is left alone."""
+        """Save a post. An edited post is read again; an unchanged one is left alone.
+
+        It then gets a new number, which was never used before. The old text may be with the model at this moment,
+        and must not end up under the edited post.
+        """
+        number = self._db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM posts").fetchone()[0]
         old = self._post("chat_id = ? AND message_id = ?", chat_id, message_id)
         if old:
             same_file = not (file_key or sha) or file_key == old.file_key or (sha and sha == old.sha)
@@ -234,13 +247,13 @@ class NoteStore:
             self._forget(old.id)
         with self._db:
             self._db.execute(
-                "INSERT INTO posts (chat_id, message_id, date, kind, name, caption, file_id, file_key, path, sha, status, reason,"
-                " reply_to, thread) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (chat_id, message_id, date, kind, name, caption, file_id, file_key, path, sha, status, reason, reply_to, thread),
+                "INSERT INTO posts (id, chat_id, message_id, date, kind, name, caption, file_id, file_key, path, sha, status, reason,"
+                " reply_to, thread) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (number, chat_id, message_id, date, kind, name, caption, file_id, file_key, path, sha, status, reason, reply_to, thread),
             )
         return True
 
-    def save_file(self, post: Post, content: bytes) -> str:
+    def save_file(self, post: Post, content: bytes) -> None:
         """Keep the file under its checksum, never under the sender's file name."""
         sha = hashlib.sha256(content).hexdigest()
         path = self.files / sha[:20]
@@ -248,9 +261,10 @@ class NoteStore:
         with self._db:
             self._db.execute("UPDATE posts SET path = ?, sha = ? WHERE id = ?", (str(path), sha, post.id))
         post.path, post.sha = str(path), sha
-        return sha
 
     def save_text(self, post: Post, parts: list[tuple[str, str]]) -> None:
+        if self.post(post.id) is None:
+            return  # it was edited while the model read it, and is read again
         rows = [(post.id, place, chunk) for place, text in parts for chunk in split(text, repeat_heading=post.kind == "file")]
         with self._db:
             self._db.execute("DELETE FROM chunks WHERE post_id = ?", (post.id,))
@@ -293,6 +307,8 @@ class NoteStore:
 
     def save_topics(self, post: Post, names: list[str]) -> list[str]:
         """Attach topics; returns the ones that did not exist before."""
+        if self.post(post.id) is None:
+            return []  # it was edited in the meantime
         known = {n.casefold(): i for i, n in self._db.execute("SELECT id, name FROM topics WHERE chat_id = ?", (post.chat_id,))}
         fresh = []
         with self._db:
@@ -394,12 +410,13 @@ class NoteStore:
             "chat_id = ? AND sha = ? AND id != ? AND status IN ('read', 'done')", post.chat_id, post.sha, post.id
         )
 
-    def topics(self, chats: set[int]) -> list[Topic]:
-        """Topics of these channels, biggest first. A topic is new for 7 days."""
+    def topics(self, chats: set[int], in_order: bool = False) -> list[Topic]:
+        """Topics of these chats, biggest first or in the order of the course. A topic is new for 7 days."""
+        order = "t.first_seen, t.id" if in_order else "COUNT(*) DESC, t.name"
         week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
         rows = self._db.execute(
             f"SELECT t.name, COUNT(*), MIN(t.first_seen) FROM topics t JOIN post_topics p ON p.topic_id = t.id"
-            f" WHERE t.chat_id IN ({_marks(chats)}) GROUP BY t.id ORDER BY COUNT(*) DESC, t.name", tuple(chats),
+            f" WHERE t.chat_id IN ({_marks(chats)}) GROUP BY t.id ORDER BY {order}", tuple(chats),
         )
         return [Topic(name, count, seen > week_ago) for name, count, seen in rows]
 
@@ -508,7 +525,11 @@ class NoteStore:
             "SELECT id, chat_id, message_id, date, kind, name, caption, file_id, file_key, path, sha, status, reason, is_title,"
             f" reply_to, thread, described FROM posts WHERE {where}", values,
         )
-        return [Post(*row) for row in rows]
+        posts = [Post(*row) for row in rows]
+        for post in posts:
+            if post.path:  # only the name counts, so the project folder can be moved
+                post.path = str(self.files / re.split(r"[\\/]", post.path)[-1])
+        return posts
 
 
 def _marks(values: set) -> str:
@@ -518,19 +539,23 @@ def _marks(values: set) -> str:
 # ----------------------------------------------------------- reading files
 
 
-def sort_post(text: str, name: str, is_photo: bool) -> dict | None:
+def sort_post(text: str, name: str, is_photo: bool, problem: str = "") -> dict | None:
     """What to do with a post, as values for `NoteStore.add`. None means there is nothing to read.
+
+    With a `problem`, the file itself cannot be used. The words written under it still count, like a deadline.
 
     Every message with text is saved. Whether it is chatter is decided by the model, not by its length.
     """
     end = Path(name.lower()).suffix
+    if problem:
+        return {"kind": "text"} if text else {"kind": "file", "status": "failed", "reason": problem}
     if is_photo or end in PICTURE_TYPES:
         return {"kind": "picture"}
     if end in {".pdf", ".pptx", ".ipynb"} | TEXT_TYPES | OPEN_TYPES:
         return {"kind": "file"}
-    if name:
-        return {"kind": "file", "status": "skipped", "reason": "This file type has no text I can read"}
-    return {"kind": "text"} if text and not text.startswith("/") else None
+    if text and not text.startswith("/"):
+        return {"kind": "text"}  # also the words under a file of another type
+    return {"kind": "file", "status": "skipped", "reason": "This file type has no text I can read"} if name else None
 
 
 def read_file(path: str, name: str) -> tuple[list[tuple[str, str]], list[int]]:

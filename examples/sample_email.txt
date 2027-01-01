@@ -1,0 +1,21 @@
+Subject: Lesson Package: Binary Search and Sorting Algorithms
+
+Dear colleague,
+
+I have attached the lesson plan in both PDF and Markdown formats. This 45-minute session for first-year computer science students covers the complexity differences between linear and binary search, step-by-step tracing of binary search, and the time and memory trade-offs between bubble sort and merge sort.
+
+Please review the materials to ensure students can distinguish between these algorithms. Specifically, verify that the examples clearly demonstrate how to choose a sorting method based on the expected number of searches.
+
+Kind regards,
+Teaching Assistant Bot
+
+----------
+
+Հարգելի՛ գործընկեր,
+
+Ես կիցել եմ դասի պլանը թե՛ PDF, թե՛ Markdown ձևաչափերով։ Տեղեկատվական տեխնոլոգիաների առաջին կուրսի ուսանողների համար նախատեսված այս 45 րոպեան սեանսը ներառում է Linear search և Binary search միջև աշխատանքային բարդության տարբերությունները, Binary search-ի քայլ առ քայլ հետևումը, ինչպես նաև Bubble sort և Merge sort միջև ժամանակային և հիշողության փոխհատումները։
+
+Խնդրում եմ ստուգել նյութերը՝ համոզվելու համար, որ ուսանողները կարողանում են տարբերակել այս ալգորիթմները։ Մասնավորապես, հաստատեք, որ օրինակները հստակորեն ցույց են տալիս, թե ինչպես ընտրել սորտման մեթոդը՝ հաշվի առնելով սպասվող որոնումների քանակը։
+
+Հարգանքով՝
+Teaching Assistant Bot

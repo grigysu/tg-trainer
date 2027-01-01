@@ -84,6 +84,7 @@ async def test_at_most_two_revisions(session):
 def test_translation_allows_only_whole_words_of_one_alphabet():
     allowed = re.compile(prompts.ARMENIAN_TEXT["pattern"])
     assert allowed.match("Սառեցնել backbone-ը (300 նկար), 5-րդ սլայդ։")
+    assert allowed.match("Bubble sort-ը պահանջում է O(n^2) քայլ, այսինքն n² ≈ 10 000։")
     for mixed in ("դասifikացում", "Лекցիան", "առաջադր任務"):
         assert not allowed.match(mixed)
 
